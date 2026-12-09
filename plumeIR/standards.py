@@ -395,6 +395,11 @@ EMISSION_DISTAL_GASES: tuple[str, ...] = ("O3",)
 # is no node grid to stay inside.
 DISTAL_GAS_SC_BOUNDS: tuple[float, float] = (0.2, 3.0)
 
+# Bounds of the solar line strength (the exponent on the solar line
+# spectrum).  The ACE-FTS atlas against the
+# 2021-08-12 MIDAC spectra wants 0.8-0.9; 0 removes the lines.
+SOLAR_STRENGTH_BOUNDS: tuple[float, float] = (0.0, 3.0)
+
 # Aerosol effective radius grids [µm], log-spaced
 AERO_R0_NODES:    np.ndarray = _readonly(np.geomspace(0.05, 10.0, 24))    # general 1-D species
 H2SO4_R0_NODES:   np.ndarray = _readonly(np.geomspace(0.05, 10.0, 24))    # H2SO4 2-D r0 axis

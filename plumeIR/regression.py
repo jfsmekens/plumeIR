@@ -268,7 +268,7 @@ def york_fit_grouped(
 
     York et al. (2004) with the weighted means taken per group: the
     objective is ``S = Σ W_i (y_i − b·x_i − a_g(i))²`` with York's ``W_i``,
-    minimised over ``b`` and every ``a_g``.  For a gas ratio over a run whose
+    minimised over ``b`` and every ``a_g``.  For a gas ratio over a series whose
     background drifts slowly, the groups are short stretches of time: the
     slope comes from the covariation *within* each stretch, and a background
     that changes between stretches goes into the intercepts instead of the

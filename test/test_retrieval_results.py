@@ -197,3 +197,47 @@ def test_converters_survive_csv_roundtrip(setup_geo, tmp_path):
                        setup_geo.to_ppm_m().dropna())
     # Bool columns coerced back correctly.
     assert loaded.targets().species.tolist() == ["SO2"]
+
+
+# =============================================================================
+# Per-spectrum column references (solar)
+# =============================================================================
+
+def test_column_references_override_ref_column():
+    """A FitResult's column_refs give scd, vcd, airmass and systematic errors."""
+    from dataclasses import replace
+    from plumeIR.retrieval.results import ColumnReference
+
+    window = {"FIT0": FitWindowConfig(label="FIT0", wn_start=2400.0, wn_stop=2550.0,
+                                      atm_gases=("CH4",), plume_gases=("SO2",),
+                                      plume_aero=(), targets=("SO2",), polydeg=0)}
+    pset = {"FIT0": ParameterSet([
+        Parameter("poly0", 1.0, True, (-5, 5), ParameterKind.POLYNOMIAL),
+        Parameter("CH4", 1.0, True, (0, np.inf), ParameterKind.GAS_ATM, ref_column=1.0),
+        Parameter("SO2", 1.0, True, (0, np.inf), ParameterKind.GAS_PLUME, ref_column=1e17),
+    ])}
+    fr = _fr("FIT0", "t0", ["poly0", "CH4", "SO2"],
+             {"poly0": 1.0, "CH4": 0.9, "SO2": 30.0},
+             {"poly0": 0.01, "CH4": 0.02, "SO2": 1.0})
+    fr = replace(fr, column_refs={
+        "CH4": ColumnReference(scd_ref=5.4e19, vcd_ref=3.6e19, airmass=1.5,
+                               airmass_sys=1e-3),
+        "SO2": ColumnReference(scd_ref=1e17, vcd_ref=0.5e17, airmass=2.0,
+                               airmass_sys=2e-3)})
+    df = ResultsTable.from_fits([fr], window, pset).to_dataframe().set_index("parameter")
+
+    assert df.loc["CH4", "scd"] == pytest.approx(0.9 * 5.4e19)      # not ref_column 1.0
+    assert df.loc["CH4", "scd_error"] == pytest.approx(0.02 * 5.4e19)
+    assert df.loc["CH4", "vcd"] == pytest.approx(0.9 * 3.6e19)
+    assert df.loc["CH4", "vcd_error"] == pytest.approx(0.02 * 3.6e19)
+    assert df.loc["CH4", "vcd_sys"] == pytest.approx(0.9 * 3.6e19 * 1e-3)
+    assert df.loc["CH4", "airmass"] == 1.5
+    assert df.loc["CH4", "airmass_sys"] == pytest.approx(1.5e-3)
+    assert df.loc["SO2", "vcd"] == pytest.approx(30.0 * 0.5e17)
+    assert np.isnan(df.loc["poly0", "vcd"]) and np.isnan(df.loc["poly0", "airmass"])
+
+
+def test_no_column_references_leave_vcd_empty(setup):
+    df = setup.to_dataframe()
+    assert df.vcd.isna().all() and df.airmass.isna().all()
+    assert df.scd.notna().any()

@@ -36,6 +36,8 @@ Point to the data directory and specify file filtering.
 | `filter_string` | str | `None` |  |  | Only keep files whose name contains this string. None = keep all |
 | `filter_ext` | str | `None` |  |  | Only keep files with this extension (e.g. 0, spc). None = all extensions |
 | `max_spec` | int | `None` |  | > 0 | Maximum number of spectra to process (the earliest by acquisition time). None = all |
+| `utc_offset` | float | `None` | hours | in [-14, 14] | UTC offset of the times as written in the files: for MIDAC the offset of the acquisition computer's clock (e.g. 1 for a laptop on UK summer time), whatever the site's own time zone; Bruker OPUS writes UTC, so 0. Overrides the files. Required for solar unless elev is set. None = the zone the files state (UTC for Bruker OPUS); unknown for MIDAC, whose times are then reported as recorded |
+| `clock_offset_s` | float | `0.0` | s |  | Correction for a computer clock that has drifted from true time, added after the time-zone conversion: time_utc = recorded - utc_offset + clock_offset_s |
 
 ## `*MODEL`
 
@@ -59,9 +61,9 @@ Measurement geometry and geometry-specific forward model flags.
 | `plume_thickness` | float | required in emission; layer: `0.05`; else `None` | km | > 0 | all | Thickness of the plume layer. None = no plume (solar) |
 | `plume_temp` | float | required in layer; else `None` | K | > 0 | all | Plume temperature, plume_temp (a priori when fitted). None = ambient at plume_height, from the atmosphere profile (emission, solar) |
 | `pathlength` | float | required in layer | km | > 0 | layer | Total geometric path length through plume and atmosphere |
-| `atm_temp` | float | required in layer | K | > 0 | layer | Ambient atmospheric temperature |
-| `atm_pres` | float | required in layer | mbar | > 0 | layer | Ambient atmospheric pressure |
-| `plume_pres` | float | required in layer | mbar | > 0 | layer | Plume gas pressure |
+| `atm_temp` | float | required in layer | K | > 0 | layer | Ambient air temperature along the path, at the instrument: the temperature at your location at the time of measurement. The emission and solar geometries take the same quantity as obs_temp; obs_temp in a layer config is an error |
+| `atm_pres` | float | required in layer | hPa | > 0 | layer | Ambient air pressure along the path, at the instrument: the pressure at your location at the time of measurement. The emission and solar geometries take the same quantity as obs_pres; obs_pres in a layer config is an error |
+| `plume_pres` | float | required in layer | hPa | > 0 | layer | Plume gas pressure |
 | `path_tracer` | str | `None` |  | one of CH4, N2O | layer | Deprecated (use a *PATH section with tracer): well-mixed ambient gas whose fitted column checks pathlength in every window that fits it (a diagnostic; it changes no fit). None = no path diagnostic |
 | `fit_plume_temp` | bool | `False` |  |  | layer and emission | Fit the plume temperature (plume_temp); emission needs an explicit plume_temp, since its bounds sit about the a priori |
 | `fit_atm_temp` | bool | `False` |  |  | layer | Fit the atmospheric temperature (atm_temp) |
@@ -70,14 +72,28 @@ Measurement geometry and geometry-specific forward model flags.
 | `source_temp` | float | `1500.0` | K | > 0 | layer | A priori source temperature |
 | `no_gas` | bool | `False` |  |  | layer | No-gas reference spectrum: not available in v3.0, must be False |
 | `plume_height` | float | required in emission; else `None` | km | > 0 | emission and solar | Height of the plume centre above sea level. None = no plume (solar) |
-| `elev` | float | required in emission, solar | degrees | in (0, 90] | emission and solar | Elevation angle of the line of sight above the horizon |
+| `elev` | float | required in emission; else `None` | degrees | in (0, 90] | emission and solar | Elevation angle of the line of sight above the horizon (emission); solar: a fixed true solar elevation for every spectrum, overriding the ephemeris (synthetic data, files without usable times). None = solar: the sun's true elevation from the ephemeris, per spectrum |
 | `obs_height` | float | required in emission, solar | km | > 0 | emission and solar | Observer altitude above sea level |
-| `atm_path` | path (must exist) | required in emission, solar |  |  | emission and solar | RFM-format atmosphere profile (a bare name is also looked for in RFM's atm directory) |
-| `obs_temp` | float | `None` | K | > 0 | emission | Observer-level ambient temperature. **Not used in v3.0; planned as a prior for the proximal layer, with obs_temp and obs_rh** |
-| `obs_rh` | float | `None` | % | in [0, 100] | emission | Observer-level relative humidity. **Not used in v3.0; planned as a prior for the proximal layer, with obs_temp and obs_rh** |
+| `atm_path` | path (must exist) | required in emission, solar |  |  | emission and solar | RFM-format atmosphere profile (a bare name is also looked for in RFM's atm directory); with a sounding or surface observations, the climatology they are merged into |
+| `sounding` | path (must exist) or `auto` / `surface` | `None` |  |  | emission and solar | Adjust atm_path to the day: a sounding file (University of Wyoming CSV or text list); auto (download the sounding nearest lat/lon and the series' median time); or surface (obs_temp, obs_rh, obs_pres at the observer). Heights are rebuilt hydrostatically; the profile built is written to the cache and recorded in summary.txt. None = atm_path as it is |
+| `sounding_max_km` | float | `300.0` | km | > 0 | emission and solar | sounding auto: farthest station accepted |
+| `sounding_max_hours` | float | `12.0` | h | > 0 | emission and solar | sounding auto: farthest launch time from the series' median time accepted |
+| `lat` | float | `None` | degrees | in [-90, 90] | emission and solar | Site latitude, north positive. None = solar: required unless elev is set; emission: required with sounding |
+| `lon` | float | `None` | degrees | in [-180, 180] | emission and solar | Site longitude, east positive. None = solar: required unless elev is set; emission: required with sounding auto |
+| `slant_path` | str | `ray_traced` |  | one of ray_traced, plane_parallel | solar | Slant path through the atmosphere: ray_traced (spherical shells with refraction, RFM's upward ray) or plane_parallel (the vertical path times 1/sin(elevation), for comparison; 0.2-1% off at 20-40 degrees, more below) |
+| `solar_strength` | float | `1.0` |  | in [0, 3] | solar | Strength of the solar lines: an exponent on the solar spectrum (a scaling of its optical depth), for an atlas whose lines are deeper or shallower than this instrument sees them (e.g. a disk-centre atlas against a full-disk view). The solar spectrum itself is always on in solar fits |
+| `fit_solar_strength` | bool | `True` |  |  | solar | Fit solar_strength per spectrum, starting from solar_strength (measured 0.80-0.82 in the SO2 and N2O windows, 0.97 in the HCl window) |
+| `solar_shift` | float | `0.0` | cm-1 |  | solar | Wavenumber shift added to the solar spectrum before it is put on the model grid (exact, on the atlas's own sampling): the atlas's offset from the telluric scale, which the fitted shift cannot take since it moves both |
+| `min_elev` | float | `10.0` | degrees | in (0, 90) | solar | Spectra with a lower true solar elevation are skipped (counted in the log): below ~10 degrees one profile no longer represents the path |
+| `tracking` | str | `manual` |  | one of manual, active | solar | How the sun was followed: manual (the disk is often partly cut off; the elevation uncertainty is estimated per spectrum from its signal level) or active (a sun tracker; pointing_error) |
+| `pointing_error` | float | `0.01` | degrees | >= 0 | solar | 1-sigma pointing error of an active sun tracker |
+| `obs_temp` | float | `None` | K | > 0 | emission and solar | sounding surface: air temperature at the observer, i.e. at your location at the time of measurement (the offset tapers to zero at the tropopause). The layer geometry takes the same quantity as atm_temp; atm_temp in an emission or solar config is an error. None = the climatology's |
+| `obs_rh` | float | `None` | % | in (0, 100] | emission and solar | sounding surface: relative humidity over water at the observer (the H2O scaling tapers to none 2 km above). None = the climatology's |
+| `obs_pres` | float | `None` | hPa | > 0 | emission and solar | Air pressure at the observer, i.e. at your location at the time of measurement. With sounding surface, the whole profile's pressures are scaled to it; in the solar geometry it also sets the dry-air column for Xgas, always when given (otherwise the profile's pressure at obs_height). The layer geometry takes the same quantity as atm_pres; atm_pres in an emission or solar config is an error. None = the climatology's |
 | `fit_dt_prox` | bool | `True` |  |  | emission | Fit the proximal layer temperature offset |
-| `dt_prox` | float | `0.0` | K |  | emission | A priori proximal layer temperature offset |
-| `fit_dt_dist` | bool | `True` |  |  | emission | Fit the distal layer temperature offset |
+| `dt_prox` | float | `0.0` | K |  | emission | A priori proximal layer temperature offset (held at it when fit_dt_prox is False) |
+| `dt_prox_from` | str | `None` |  | one of opaque_bt | emission | Hold dt_prox per spectrum from a measurement: opaque_bt, the spectrum's opaque-band brightness temperature (the air at the instrument) minus the profile's temperature at obs_height. Needs the CO2 band below 700 cm-1 or the H2O band at 1450-1550 cm-1 in the spectra; not with fit_dt_prox : True. None = dt_prox as configured |
+| `fit_dt_dist` | bool | `True` |  |  | emission | Fit the distal layer temperature offset (held at dt_dist when False) |
 | `dt_dist` | float | `0.0` | K |  | emission | A priori distal layer temperature offset |
 | `h2o_scaling` | int | `3` |  | one of 0, 1, 2, 3 | emission | Number of atmospheric layers the shared H2O_sc parameter scales (0 disables it) |
 | `model_aero_scattering` | bool | `False` |  |  | emission | Add the aerosol single-scattering source term to the plume |
@@ -96,33 +112,39 @@ What is done to the spectra before the fits (optional section).
 | `self_file` | path (must exist) | `None` |  |  | layer | Self-emission spectrum. None = find '*self*' files in the data directory |
 | `background` | str | `report` |  | one of off, report, apply | layer | Additive background from the opaque bands (self-emission scale and zero level): off, report (measured and written), or apply (subtracted instead of the self spectrum, unclipped) |
 | `registration` | str | `report` |  | one of off, report, apply | layer and emission | Wavenumber shift and scale by cross-correlation with a model spectrum: off, report (measured and written), or apply (the wavenumber axis corrected before the fits, per spectrum; shift still fitted) |
+| `min_sun_fraction` | float | `0.2` |  | in [0, 1] | solar | Spectra whose sun fraction (98th percentile of the single beam over 1750-3000 cm-1, or over >= 4000 cm-1 for a NIR window, against the full-sun level) is below this in any range the windows use are skipped, or only flagged with full_sun : trailing: a sun mostly outside the field of view, or cloud. 0 keeps every spectrum. Below 0.2 the fits break down (2021-08-12 data) |
+| `full_sun` | str | `series` |  | one of series, trailing | solar | What the full-sun level (the 95th percentile of the spectra's levels) is taken over: series, or trailing, the full_sun_window minutes up to each spectrum, which needs no later spectra |
+| `full_sun_window` | float | `60.0` | min | > 0 | solar | full_sun : trailing: length of the window |
+| `full_sun_warmup` | int | `10` |  | >= 0 | solar | full_sun : trailing: a sun fraction resting on this many spectra or fewer is marked provisional |
 | `reference_spectra` | int | `10` |  | >= 1 | layer | Number of first spectra whose median top hull is the reference for the relative scale and temperature (taken from the start of the series, so it also works in real time) |
 
 ## `*RETRIEVAL`
 
 Retrieval method and parameters passed to the forward model.
 
-| Key | Type | Default | Unit | Allowed | Description |
-|---|---|---|---|---|---|
-| `retrieval_method` | str | `nlls` |  | one of nlls, oe | Retrieval backend: nlls (non-linear least squares) or oe (optimal estimation) |
-| `use_bounds` | bool | `True` |  |  | Apply parameter bounds during optimisation |
-| `update_params` | bool | `False` |  |  | Seed each fit with the previous spectrum's result (serial runs only) |
-| `fit_r0` | flags | `True` |  | one of AEROSOL, ASH, DUST, H2SO4_aq, HNO3_aq, ICE, OC, SOOT, WATER | Fit the aerosol effective radius (r0_SPECIES): True, False, or the aerosols whose size is fitted (the others held) |
-| `fit_wt` | flags | `False` |  | one of AEROSOL, ASH, DUST, H2SO4_aq, HNO3_aq, ICE, OC, SOOT, WATER | Fit the aerosol composition (wt_SPECIES, H2SO4_aq only): True, False, or the aerosols whose composition is fitted |
-| `use_babs_aero` | bool | `True` |  |  | Use the aerosol absorption (Babs) rather than extinction (Bext) |
-| `fit_fov` | bool | `True` |  |  | Fit the instrument field of view |
-| `fov` | float | `0.02` | rad | in (0, 1) | A priori field of view |
-| `fit_broad_frac` | bool | `False` |  |  | Fit the fraction of the line shape in a second, broader Gaussian component (an instrument whose line shape a uniform FOV cannot describe, e.g. scattering optics) |
-| `broad_frac` | float | `0.0` |  | in [0, 1] | Fraction of the line shape in the broad component (0: off; the a priori when fitted) |
-| `fit_broad_width` | bool | `False` |  |  | Fit the width of the broad line-shape component |
-| `broad_width` | float | `0.5` | cm⁻¹ | > 0 | Standard deviation of the broad line-shape component's Gaussian |
-| `fit_max_opd` | bool | `False` |  |  | Fit the maximum optical path difference |
-| `max_opd` | float | `1.8` | cm | > 0 | Maximum optical path difference. None = read from the data files; 1.8 where they do not record it |
-| `apod_type` | str | `NB medium` |  | one of Boxcar, Uniform, Triangular, Blackman-Harris, Happ-Genzel, Hamming, Lorenz, Gaussian, NB weak, NB medium, NB strong, Cosine | ILS apodization function. None = read from the data files; NB medium where they do not record it |
-| `fit_shift` | bool | `True` |  |  | Fit the wavenumber shift |
-| `shift` | float | `0.0` | cm⁻¹ |  | A priori wavenumber shift |
-| `fit_offset` | bool | `False` |  |  | Fit an additive spectral offset |
-| `offset` | float | `0.0` |  |  | A priori spectral offset |
+| Key | Type | Default | Unit | Allowed | Geometries | Description |
+|---|---|---|---|---|---|---|
+| `retrieval_method` | str | `nlls` |  | one of nlls, oe | all | Retrieval backend: nlls (non-linear least squares) or oe (optimal estimation) |
+| `use_bounds` | bool | `True` |  |  | all | Apply parameter bounds during optimisation |
+| `update_params` | bool | `False` |  |  | all | Seed each fit with the previous spectrum's result (serial runs only) |
+| `fit_r0` | flags | `True` |  | one of AEROSOL, ASH, DUST, H2SO4_aq, HNO3_aq, ICE, OC, SOOT, WATER | all | Fit the aerosol effective radius (r0_SPECIES): True, False, or the aerosols whose size is fitted (the others held) |
+| `fit_wt` | flags | `False` |  | one of AEROSOL, ASH, DUST, H2SO4_aq, HNO3_aq, ICE, OC, SOOT, WATER | all | Fit the aerosol composition (wt_SPECIES, H2SO4_aq only): True, False, or the aerosols whose composition is fitted |
+| `fit_dual_atm` | flags | solar: `False`; else `True` |  | one of 23 names (see `plumeIR.constants`) | layer and solar | Fit the ambient part (GAS_atm) of a gas listed both in atm_gases and plume_gases: True, False (held at the a priori), or the gases whose ambient part is fitted |
+| `use_babs_aero` | bool | `True` |  |  | all | Use the aerosol absorption (Babs) rather than extinction (Bext) |
+| `stage_fov` | bool | solar: `True`; else `False` |  |  | all | Fit in two stages when fov is fitted: first with fov held at its starting value, then everything from that solution with fov free (guards against fov running away from a poor start; on by default for solar, where the SO2 window needs it, off elsewhere, where it costs 3-10x for no gain) |
+| `fit_fov` | bool | `True` |  |  | all | Fit the instrument field of view |
+| `fov` | float | layer: `0.04`; solar: `0.04`; else `0.02` | rad | in (0, 1) | all | Field of view: the starting value when fit_fov is True, the value used when it is False |
+| `fit_broad_frac` | bool | `False` |  |  | all | Fit the fraction of the line shape in a second, broader Gaussian component (an instrument whose line shape a uniform FOV cannot describe, e.g. scattering optics) |
+| `broad_frac` | float | `0.0` |  | in [0, 1] | all | Fraction of the line shape in the broad component (0: off; the a priori when fitted) |
+| `fit_broad_width` | bool | `False` |  |  | all | Fit the width of the broad line-shape component |
+| `broad_width` | float | `0.5` | cm⁻¹ | > 0 | all | Standard deviation of the broad line-shape component's Gaussian |
+| `fit_max_opd` | bool | `False` |  |  | all | Fit the maximum optical path difference |
+| `max_opd` | float | `1.8` | cm | > 0 | all | Maximum optical path difference. None = read from the data files; 1.8 where they do not record it |
+| `apod_type` | str | `NB medium` |  | one of Boxcar, Uniform, Triangular, Blackman-Harris, Happ-Genzel, Hamming, Lorenz, Gaussian, NB weak, NB medium, NB strong, Cosine | all | ILS apodization function. None = read from the data files; NB medium where they do not record it |
+| `fit_shift` | bool | `True` |  |  | all | Fit the wavenumber shift |
+| `shift` | float | `0.0` | cm⁻¹ |  | all | A priori wavenumber shift |
+| `fit_offset` | bool | `False` |  |  | all | Fit an additive spectral offset |
+| `offset` | float | `0.0` |  |  | all | A priori spectral offset |
 
 Keys named by pattern:
 
@@ -139,6 +161,7 @@ Gas ratios and live plotting (optional section).
 | `ratios` | list | `None` |  |  | Species ratios y:x, e.g. HCl:SO2, CO2:SO2 (targets of active windows). None = no ratios |
 | `scroll` | int | `200` |  | >= 3 | Number of latest spectra highlighted and regressed while a run is live |
 | `regression` | str | `siegel` |  | one of siegel, theil, odr | Ratio regression: Siegel repeated medians, Theil-Sen, or odr (York et al. 2004, weighted by both columns' fit errors) |
+| `color_by` | str | `None` |  |  | Colour of the points on the ratio plots: a target (e.g. N2O, plume_temp), any window's parameter or fit quality (FIT3_atm_temp, FIT1_R2), time, sun_fraction (solar), tracer (layer: the path from *PATH; solar: XN2O), plume (the SO2 column, else the first target's) or species (the y species' own colour). None = one colour for every spectrum |
 | `rh` | float | `None` | % | in (0, 100] | Relative humidity at collection, for the H2O background on ratio panels (layer). None = no H2O background |
 
 Keys named by pattern:
@@ -168,11 +191,13 @@ Only active windows (`fit : True`) are checked beyond `fit`; "required" means re
 | `fit_plume_temp` | bool | `None` |  |  | layer | Per-window override: fit the plume temperature (plume_temp). None = inherit from *GEOMETRY |
 | `fit_atm_temp` | bool | `None` |  |  | layer | Per-window override: fit the atmospheric temperature. None = inherit from *GEOMETRY |
 | `fit_r0` | flags | `None` |  | one of AEROSOL, ASH, DUST, H2SO4_aq, HNO3_aq, ICE, OC, SOOT, WATER | all | Per-window override: fit the effective radius (r0_SPECIES) of every aerosol in this window (True / False) or of those named. None = inherit from *RETRIEVAL |
+| `fit_dual_atm` | flags | `None` |  | one of 23 names (see `plumeIR.constants`) | layer and solar | Per-window override: fit the ambient part (GAS_atm) of every dual gas in this window (True / False) or of those named. None = inherit from *RETRIEVAL |
 | `fit_wt` | flags | `None` |  | one of AEROSOL, ASH, DUST, H2SO4_aq, HNO3_aq, ICE, OC, SOOT, WATER | all | Per-window override: fit the composition (wt_SPECIES, H2SO4_aq only) of every aerosol in this window (True / False) or of those named. None = inherit from *RETRIEVAL |
 | `model_plume_emission` | bool | `None` |  |  | layer | Per-window override: model plume gas emission. None = inherit from *GEOMETRY |
 | `tracer` | str | `None` |  | one of CH4, N2O | layer | *PATH only, required there: the well-mixed ambient gas whose fitted column measures the source-instrument path (a diagnostic; it changes no fit). An atm_gas of this window, a plume gas or target in none. None = not the path window |
 | `plume_temp_from` | str | `None` |  |  | layer | Label of an earlier window fitting plume_temp (e.g. FIT0); its per-spectrum value is held fixed here. None = the window's own plume_temp |
 | `atm_temp_from` | str | `None` |  |  | layer | Label of an earlier window fitting atm_temp (e.g. FIT0); its per-spectrum value is held fixed here. None = the window's own atm_temp |
+| `shift_from` | str | `None` |  |  | all | Label of an earlier window (e.g. FIT0); its per-spectrum fitted shift is this window's starting shift, still fitted here. For a window whose shift can lock onto a wrong solution. None = the a priori shift |
 
 ## `*DEFAULTS`
 

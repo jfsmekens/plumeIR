@@ -30,17 +30,23 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from plumeIR.atmosphere import ProfileRecord, prepare_profile
+from plumeIR.atmosphere.column import DryAirColumn, dry_air_column
 from plumeIR.preprocess.products import PreprocessReport, preprocess_products
-from plumeIR.config.builder import build_from_config
+from plumeIR.config.builder import build_from_config, resolve_plume_temp
 from plumeIR.config.objects import PlotConfig, PreprocessConfig, SolarGeometry
+from plumeIR.preprocess.sun import observe_sun
+from plumeIR.preprocess.sun_fraction import SunFractions, measure_sun_fraction
+from plumeIR.ephemeris import visible_range
 from plumeIR.exceptions import PlumeIRError
 from plumeIR.preprocess import preprocess_spectra
 from plumeIR.reference import build_reference_for
+from plumeIR.reference.reference import _resolve_cache_dir
 from plumeIR.retrieval import ResultsTable
-from plumeIR.retrieval.run import SpectrumFits, collect_results, iter_retrieval
+from plumeIR.retrieval.run import SpectrumFits, _spectrum_id, collect_results, iter_retrieval
 from plumeIR.spectra import explain_no_spectra, load_spectra
 from plumeIR.spectra.spectrum import resolve_instrument_ils
 
@@ -73,6 +79,12 @@ class RunSetup:
     preprocess_report : PreprocessReport or None
         What the whole-spectrum preprocessing measured (and applied), per spectrum
         and for the run; ``None`` when the setup was built without it.
+    profile : ProfileRecord or None
+        How the profile was adjusted to the day (``*GEOMETRY sounding``);
+        ``geometry.atm_path`` is then the profile built.  ``None``: the
+        configured ``atm_path`` as it is.
+    dry_air : DryAirColumn or None
+        The air above the observer, for Xgas (solar); None in other geometries.
     """
     data:       object
     model:      object
@@ -85,6 +97,8 @@ class RunSetup:
     plot:       PlotConfig = PlotConfig()
     preprocess: PreprocessConfig = PreprocessConfig()
     preprocess_report: PreprocessReport | None = None
+    profile:    ProfileRecord | None = None
+    dry_air:    DryAirColumn | None = None
 
     @property
     def n_spectra(self) -> int:
@@ -98,8 +112,10 @@ def warn_experimental(geometry, retrieval, windows=()) -> None:
     never implemented, such as seed_param, were removed from the config on
     2026-11-12; the validator warns about them as unknown keys.)
 
-    Supported in v3.0: layer and emission geometries with NLLS.  Solar
-    occultation and optimal estimation run but are not validated on real data.
+    Supported: layer and emission geometries, and solar occultation for plume
+    columns and ratios in mid-infrared windows with manual tracking, all with
+    NLLS.  Solar in the near infrared or with an active tracker, and optimal
+    estimation, run but are not validated on real data.
 
     Parameters
     ----------
@@ -111,24 +127,73 @@ def warn_experimental(geometry, retrieval, windows=()) -> None:
         The run's windows, for options set per window.
     """
     if isinstance(geometry, SolarGeometry):
-        logger.warning(
-            "Solar geometry is experimental: the forward model and reference "
-            "are built, but there is no solar preprocessing and it has not "
-            "been run on real solar data (P6-3, DEFER-1)")
+        nir = [w.label for w in windows
+               if visible_range(0.5 * (w.wn_start + w.wn_stop)) == "nir"]
+        if nir:
+            logger.warning("Solar windows in the near infrared (%s) are experimental: "
+                           "never run on validated real data", ", ".join(nir))
+        if geometry.tracking == "active":
+            logger.warning("Solar with tracking : active is experimental: only "
+                           "hand-tracked spectra have been validated")
     if retrieval.retrieval_method == "oe":
         logger.warning(
             "Optimal estimation is experimental: it has not been validated on "
             "real data, and prior widths default to a quarter of each "
             "parameter's bounds unless sigma_prior is set (P11-7)")
     for window in windows:
-        if window.dual_gases:
+        if not window.dual_gases:
+            continue
+        parts = ", ".join(f"{window.atm_name(g)} + {g}" for g in window.dual_gases)
+        if isinstance(geometry, SolarGeometry):
+            # An equilibrated plume is spectrally
+            # almost ambient; both HCl parts free were degenerate on real data.
+            logger.warning(
+                "%s: %s as ambient and plume parts (%s) is experimental. The "
+                "ambient part is held at the a priori profile unless "
+                "fit_dual_atm frees it; fitting both was degenerate on the one "
+                "dataset tested (error correlation -0.995 for HCl)",
+                window.label, list(window.dual_gases), parts)
+        else:
             logger.warning(
                 "%s: %s fitted as ambient and plume parts (%s) is experimental: "
                 "both parts are recovered from synthetic spectra, but on the "
                 "only real dataset tested the ambient CO2 stays 1.5-1.6x the "
-                "expected column", window.label,
-                list(window.dual_gases),
-                ", ".join(f"{window.atm_name(g)} + {g}" for g in window.dual_gases))
+                "expected column", window.label, list(window.dual_gases), parts)
+
+
+def prepare_spectra(cfg: dict) -> tuple[list, list, SunFractions | None]:
+    """
+    Load and preprocess the spectra of a config, before anything slow.
+
+    Parameters
+    ----------
+    cfg : dict
+        Built by :func:`~plumeIR.config.builder.build_from_config`.
+
+    Returns
+    -------
+    raw, spectra : list of Spectrum
+        As loaded, and preprocessed; no spectrum dropped.
+    fractions : SunFractions or None
+        How much of the sun each spectrum saw (solar only).
+
+    Raises
+    ------
+    PlumeIRError
+        If no spectra are found.
+    """
+    data, geometry, pre = cfg["data"], cfg["geometry"], cfg["preprocess"]
+    raw = load_spectra(data)
+    if not raw:
+        raise PlumeIRError(explain_no_spectra(data))
+    spectra = preprocess_spectra(raw, geometry, data, pre)
+    fractions = None
+    if isinstance(geometry, SolarGeometry):
+        fractions = measure_sun_fraction(
+            spectra, cfg["windows"], min_sun_fraction=pre.min_sun_fraction,
+            full_sun=pre.full_sun, full_sun_window=pre.full_sun_window,
+            full_sun_warmup=pre.full_sun_warmup)
+    return raw, spectra, fractions
 
 
 def prepare_run(
@@ -173,14 +238,37 @@ def prepare_run(
 
     # Spectra first: a wrong data_dir or file filter fails in seconds, not
     # after minutes of reference building.
-    raw = load_spectra(data)
-    if not raw:
-        raise PlumeIRError(explain_no_spectra(data))
-    spectra = preprocess_spectra(raw, geometry, data, cfg["preprocess"])
+    raw, spectra, fractions = prepare_spectra(cfg)
+    if isinstance(geometry, SolarGeometry):
+        # Where the sun was (elevation, uncertainty); spectra below min_elev
+        # or min_sun_fraction dropped.
+        sun_table = fractions.table([_spectrum_id(s) for s in spectra])
+        spectra = observe_sun(spectra, geometry, fractions)
+        sun_table["fitted"] = sun_table["spectrum_id"].isin(
+            {_spectrum_id(s) for s in spectra})
+        kept = {s.filename for s in spectra}
+        raw = [r for r in raw if r.filename in kept]
+    # The profile adjusted to the day (*GEOMETRY sounding), before anything
+    # reads atm_path; emission's plume temperature then comes from it.
+    geometry, profile = prepare_profile(
+        geometry, spectra, _resolve_cache_dir(cache_dir, model))
+    if profile is not None:
+        geometry = resolve_plume_temp(geometry, profile_built=True)
     # max_opd / apod_type from the data files, once for the run, so the setup
     # carries the values the fits will use.  The references are built from the
     # config's retrieval settings, as before, so their cache keys are unchanged.
     resolved = resolve_instrument_ils(retrieval, spectra)
+    # The dry-air column for Xgas, from the profile the fits use.  Gravity
+    # needs the latitude (0.5% between equator and pole), which a solar
+    # config with a fixed elev may leave out: no Xgas then.
+    dry_air = None
+    if isinstance(geometry, SolarGeometry):
+        if geometry.lat is None:
+            logger.warning("No Xgas: the dry-air column needs *GEOMETRY lat "
+                           "(gravity), which is not set")
+        else:
+            dry_air = dry_air_column(geometry.atm_path, geometry.obs_height,
+                                     geometry.lat, geometry.obs_pres)
 
     references: dict = {}
     params:     dict = {}
@@ -201,13 +289,17 @@ def prepare_run(
         windows=windows, params=params, references=references,
         preprocess=cfg["preprocess"], raw=list(raw), spectra=list(spectra))
     spectra, preprocess_report = preprocess_products(products_input, cache_dir=cache_dir)
+    if isinstance(geometry, SolarGeometry):
+        preprocess_report = replace(preprocess_report, table=sun_table,
+                                    sun=tuple(fractions.summary_lines()))
 
     return RunSetup(data=data, model=model, geometry=geometry,
                     retrieval=resolved, windows=windows, params=params,
                     references=references, spectra=list(spectra),
                     plot=cfg.get("plot", PlotConfig()),
                     preprocess=cfg["preprocess"],
-                    preprocess_report=preprocess_report)
+                    preprocess_report=preprocess_report,
+                    profile=profile, dry_air=dry_air)
 
 
 @dataclass(frozen=True)
@@ -283,7 +375,8 @@ def collect_run(setup: RunSetup, items: Iterable[SpectrumFits]) -> ResultsTable:
     ResultsTable
         Rows in input order.
     """
-    return collect_results(items, setup.windows, setup.params, setup.geometry)
+    return collect_results(items, setup.windows, setup.params, setup.geometry,
+                           dry_air=setup.dry_air)
 
 
 def run_from_config(

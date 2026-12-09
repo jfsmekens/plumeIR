@@ -35,7 +35,7 @@ import numpy as np
 
 from plumeIR.exceptions import FitError
 from plumeIR.forward.factory import build_forward_model
-from plumeIR.config.objects import FitWindowConfig
+from plumeIR.config.objects import EmissionGeometry, FitWindowConfig, SolarGeometry
 from plumeIR.parameters.parameter import ParameterKind, ParameterSet
 from plumeIR.retrieval.nlls import NonLinearLeastSquares
 from plumeIR.retrieval.oe import OptimalEstimation
@@ -87,6 +87,32 @@ def _spectrum_id(spectrum) -> str:
     return fn.stem if fn is not None else str(id(spectrum))
 
 
+def _solar_kwargs(spectrum, geometry, sid: str) -> dict:
+    """
+    Per-spectrum forward-model input of the solar geometry: the true solar
+    elevation from the spectrum's sun observation
+    (:func:`plumeIR.preprocess.sun.observe_sun`), at which the slant tables
+    are queried.
+
+    Raises
+    ------
+    FitError
+        For a solar spectrum without a sun observation.
+    """
+    if not isinstance(geometry, SolarGeometry):
+        return {}
+    if spectrum.sun is None:
+        raise FitError(f"Spectrum {sid}: no solar elevation (the sun observation "
+                       f"is set by prepare_run for solar runs)")
+    return {"elevation": spectrum.sun.elevation, "sigma_elev": spectrum.sun.sigma_elev}
+
+
+def _hold(params: ParameterSet, name: str) -> ParameterSet:
+    """A copy of ``params`` with ``name`` held at its current value."""
+    return ParameterSet([dataclasses.replace(p, vary=False) if p.name == name else p
+                         for p in params])
+
+
 def _fit_spectrum(spectrum, *, references, params, windows, geometry,
                   retrieval, backend, sigma, seeds=None) -> list[FitResult]:
     """
@@ -106,20 +132,43 @@ def _fit_spectrum(spectrum, *, references, params, windows, geometry,
                     if n in seeds[label]}
             base = base.seeded(warm)
         base = _staged_temps(base, window, done, sid)
+        base = _staged_shift(base, window, done, sid)
+        base = _measured_dt_prox(base, spectrum, geometry, references[label], sid)
         trimmed = spectrum.trim(window.wn_start, window.wn_stop)
         pset = _seed_polynomial(base, trimmed.y)            # per-spectrum poly0
+        extra = _solar_kwargs(spectrum, geometry, sid)
+        nfev_first = 0
+        if getattr(retrieval, "stage_fov", False) and "fov" in pset.varied_names():
+            # Stage 1: fov held at its start, so the columns move first; stage
+            # 2 starts from there with fov free.  A failed first stage falls
+            # back to the plain fit from the original start.
+            held = _hold(pset, "fov")
+            first = backend.fit(
+                build_forward_model(references[label], held, geometry, retrieval,
+                                    window, trimmed.wn, **extra),
+                held, trimmed.y, sigma=sigma, window_label=label, spectrum_id=sid)
+            if first.success:
+                pset = pset.seeded({n: first.values[n] for n in held.varied_names()})
+                nfev_first = first.nfev
         forward = build_forward_model(
-            references[label], pset, geometry, retrieval, window, trimmed.wn
+            references[label], pset, geometry, retrieval, window, trimmed.wn,
+            **extra,
         )
         fr = backend.fit(
             forward, pset, trimmed.y,
             sigma=sigma, window_label=label, spectrum_id=sid,
         )
+        if nfev_first:
+            fr = dataclasses.replace(fr, nfev=fr.nfev + nfev_first)
         # The gas-free continuum at the fitted values, for display (v2's bkg).
         p_fit = np.array([fr.values[n] for n in fr.varied_names], dtype=float)
         continuum = forward.continuum(p_fit)
         if continuum is not None:
             fr = dataclasses.replace(fr, continuum=continuum)
+        # Per-spectrum column conversions (solar: scd, vcd, airmass).
+        column_refs = forward.column_references()
+        if column_refs:
+            fr = dataclasses.replace(fr, column_refs=column_refs)
         out.append(fr)
         done[label] = fr
     return out
@@ -165,6 +214,110 @@ def _staged_temps(base: ParameterSet, window: FitWindowConfig,
         lo, hi = base[name].bounds
         staged[name] = min(max(float(source.values[name]), lo), hi)
     return base.seeded(staged) if staged else base
+
+
+def _measured_dt_prox(base: ParameterSet, spectrum, geometry, reference,
+                      sid: str) -> ParameterSet:
+    """
+    Hold ``dt_prox`` at this spectrum's measured near-field air temperature.
+
+    With ``GEOMETRY.dt_prox_from : opaque_bt`` (emission), ``dt_prox`` is the
+    spectrum's opaque-band brightness temperature
+    (:func:`plumeIR.preprocess.envelope.opaque_brightness_temperature`, the
+    air within metres of the instrument) minus the profile's temperature at
+    ``obs_height`` (``Reference.T_surface``), clipped to its bounds.  The
+    offset is applied to the whole proximal layer, i.e. the profile's error
+    at the observer is taken as uniform up to the plume.  Without a brightness temperature (no positive radiance)
+    the configured ``dt_prox`` stays, logged at WARNING.
+
+    Parameters
+    ----------
+    base : ParameterSet
+        The window's parameters (``dt_prox`` held by the builder).
+    spectrum : Spectrum
+        The whole calibrated spectrum, before trimming to the window.
+    geometry : EmissionGeometry or other
+        Anything else passes ``base`` through.
+    reference : Reference
+        The window's reference, for ``T_surface``.
+    sid : str
+        Spectrum identifier, for messages.
+
+    Returns
+    -------
+    ParameterSet
+
+    Raises
+    ------
+    FitError
+        When the spectrum reaches no opaque band, or the reference has no
+        surface temperature.
+    """
+    if not isinstance(geometry, EmissionGeometry) or geometry.dt_prox_from is None \
+            or "dt_prox" not in base.names():
+        return base
+    from plumeIR.preprocess.envelope import (OPAQUE_BT_BANDS, covers_opaque_band,
+                                             opaque_brightness_temperature)
+    if not covers_opaque_band(spectrum.wn):
+        bands = ", ".join(f"{a:.0f}-{b:.0f}" for a, b in OPAQUE_BT_BANDS)
+        raise FitError(
+            f"Spectrum {sid}: dt_prox_from : opaque_bt needs an opaque band "
+            f"({bands} cm-1) in the spectrum, which spans "
+            f"{float(np.nanmin(spectrum.wn)):.0f}-{float(np.nanmax(spectrum.wn)):.0f} cm-1")
+    t_obs = getattr(reference, "T_surface", None)
+    if t_obs is None:
+        raise FitError(f"Spectrum {sid}: the reference has no temperature at "
+                       f"obs_height (T_surface), needed by dt_prox_from")
+    bt = opaque_brightness_temperature(spectrum.wn, spectrum.y)
+    if not np.isfinite(bt):
+        logger.warning("%s: no opaque-band brightness temperature; dt_prox held "
+                       "at the configured %.2f K", sid, base["dt_prox"].value)
+        return base
+    lo, hi = base["dt_prox"].bounds
+    dt = bt - float(t_obs)
+    if not lo <= dt <= hi:
+        logger.warning("%s: measured dt_prox %+.2f K (brightness temperature "
+                       "%.2f K, profile %.2f K) clipped to [%g, %g]",
+                       sid, dt, bt, t_obs, lo, hi)
+    return base.seeded({"dt_prox": min(max(dt, lo), hi)})
+
+
+def _staged_shift(base: ParameterSet, window: FitWindowConfig,
+                  done: dict[str, FitResult], sid: str) -> ParameterSet:
+    """
+    Start ``shift`` at the source window's fit for this spectrum.
+
+    ``window.shift_from`` names an earlier window (the validator checks the
+    order).  Unlike the staged temperatures the value is a starting point:
+    ``shift`` keeps its own ``vary``.  A failed or missing source fit leaves
+    the a priori, logged at DEBUG.
+
+    Parameters
+    ----------
+    base : ParameterSet
+        The receiving window's parameters.
+    window : FitWindowConfig
+        The receiving window.
+    done : dict[str, FitResult]
+        This spectrum's fits so far, by window label.
+    sid : str
+        Spectrum identifier, for the log.
+
+    Returns
+    -------
+    ParameterSet
+        ``base`` itself when nothing is passed, else a seeded copy.
+    """
+    src = window.shift_from
+    if src is None or "shift" not in base.names():
+        return base
+    source = done.get(src)
+    if source is None or not source.success or "shift" not in source.values:
+        logger.debug("%s %s: no shift from %s; starting at the a priori %.4f",
+                     sid, window.label, src, base["shift"].value)
+        return base
+    lo, hi = base["shift"].bounds
+    return base.seeded({"shift": min(max(float(source.values["shift"]), lo), hi)})
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +456,11 @@ def iter_retrieval(
             "OE without a measurement noise: every point is given sigma = 1.0 "
             "in the spectrum's units, so the posterior errors are not "
             "calibrated. Pass sigma to read them as uncertainties")
+    if isinstance(geometry, EmissionGeometry) and geometry.dt_prox_from is not None:
+        t_obs = sorted({round(float(r.T_surface), 2) for r in references.values()
+                        if getattr(r, "T_surface", None) is not None})
+        logger.info("dt_prox per spectrum: opaque-band brightness temperature minus "
+                    "the profile at obs_height (%s K)", ", ".join(f"{t:.2f}" for t in t_obs))
     return _stream(spectra, references, params, windows, geometry, retrieval,
                    parallel=parallel, n_workers=n_workers, sigma=sigma,
                    update_params=update_params, max_nfev=max_nfev)
@@ -367,6 +525,7 @@ def collect_results(
     windows:  dict,
     params:   dict,
     geometry,
+    dry_air=None,
 ) -> ResultsTable:
     """
     Collect a run's stream, or the part of it already read, into one table.
@@ -381,6 +540,9 @@ def collect_results(
         ``FitWindowConfig`` and ``ParameterSet`` keyed by window label.
     geometry
         The run geometry, which supplies the P/T for unit conversions.
+    dry_air : DryAirColumn or None
+        The air above the observer, for the Xgas columns (solar); see
+        :meth:`ResultsTable.from_fits`.
 
     Returns
     -------
@@ -389,7 +551,8 @@ def collect_results(
     items = sorted(stream, key=lambda item: item.index)
     fits = [fr for item in items for fr in item.fits]
     geometries = {label: geometry for label in windows}
-    return ResultsTable.from_fits(fits, windows, params, geometries=geometries)
+    return ResultsTable.from_fits(fits, windows, params, geometries=geometries,
+                                  dry_air=dry_air)
 
 
 def run_retrieval(

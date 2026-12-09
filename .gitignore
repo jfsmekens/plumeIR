@@ -80,5 +80,6 @@ bbt*.out
 htmlcov/
 .coverage
 
-# Command-line run folders (python -m plumeIR, default --output-dir)
+# Command-line results folders (python -m plumeIR, default --output-dir; plumeIR_runs before 2026-12-03)
 plumeIR_runs/
+plumeIR_results/

@@ -28,7 +28,7 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from plumeIR.config.keys import path_keys
+from plumeIR.config.keys import KEYS, path_keys
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,7 @@ def resolve_config_paths(raw: dict, base_dir: str | Path) -> dict:
     for section, key in PATH_KEYS:
         sec = raw.get(section)
         value = sec.get(key) if isinstance(sec, dict) else None
-        if not isinstance(value, str):
+        if not isinstance(value, str) or KEYS[(section, key)].is_keyword(value):
             continue
 
         search = [atm_dir] if atm_dir and (section, key) in RFM_ATM_KEYS else []

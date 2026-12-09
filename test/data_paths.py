@@ -40,6 +40,10 @@ MIDAC_DIR: Path = DATA_ROOT / "2021-08-11-IMO"
 #: directory, without its generated artifacts.
 LAYER_DEMO_DIR: Path = DATA_ROOT / "2021-08-11"
 
+#: MIDAC .spc, 2021-08-12 solar occultation at Geldingadalir, five sets with
+#: interferograms and single beams; field notes in Notes.txt.  The laptop clock was most likely on UTC+1.
+SOLAR_DIR: Path = DATA_ROOT / "2021-08-12"
+
 # --- Individual files -------------------------------------------------------
 
 BRUKER_PLUME: Path = BRUKER_DIR / "plume2019_09_11_1829_53_253000.0"

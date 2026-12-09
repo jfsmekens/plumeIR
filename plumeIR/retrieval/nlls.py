@@ -46,7 +46,7 @@ def _inverse_normal(jac: np.ndarray) -> np.ndarray | None:
     huge finite values for them rather than raising, as it did before this
     function existed.
 
-    Found 2026-11-16 on the emission validation run: in 230 of 300 spectra
+    Found 2026-11-16 on the emission validation series: in 230 of 300 spectra
     an aerosol fits to zero, its size ``r0_`` then has no effect, ``JᵀJ`` is
     singular, and every error of the fit, SO2's included, was lost.
     """

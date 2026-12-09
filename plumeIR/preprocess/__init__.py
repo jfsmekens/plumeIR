@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 def preprocess_spectra(spectra: list, geometry, data_config, preprocess) -> list:
     """
-    Apply the geometry-appropriate preprocessing to a run's spectra.
+    Apply the geometry-appropriate preprocessing to the spectra of a series.
 
     Dispatches on the geometry type so the pipeline stays geometry-agnostic.
 

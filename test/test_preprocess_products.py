@@ -275,13 +275,13 @@ class TestArchive:
         assert all(p.stat().st_size > 0 for p in written)
 
     def test_missing_or_unknown(self, tmp_path):
-        from plumeIR.exceptions import RunFolderError
+        from plumeIR.exceptions import ResultsFolderError
         from plumeIR.preprocess.archive import read_preprocess_archive
-        with pytest.raises(RunFolderError, match="no preprocess"):
+        with pytest.raises(ResultsFolderError, match="no preprocess"):
             read_preprocess_archive(tmp_path)
         np.savez(tmp_path / "preprocess.npz", format=np.asarray(99))
         (tmp_path / PREP_NAME).write_text("spectrum_id\n")
-        with pytest.raises(RunFolderError, match="layout version 99"):
+        with pytest.raises(ResultsFolderError, match="layout version 99"):
             read_preprocess_archive(tmp_path)
 
 

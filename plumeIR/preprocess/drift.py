@@ -2,7 +2,7 @@
 Slow instrument drift shared by every preprocessing reference.
 
 Three preprocessing inputs are the same kind of object: a per-wavenumber
-quantity measured a handful of times over a run, which must be evaluated at
+quantity measured a handful of times over a series, which must be evaluated at
 each scene spectrum's acquisition time.  They are the layer geometry's
 self-emission background, and the emission geometry's blackbody calibration
 (gain and offset) and clear-sky reference.

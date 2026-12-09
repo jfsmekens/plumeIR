@@ -56,8 +56,7 @@ MOVED_KEYS: dict[tuple[str, str], str] = {
     ("GEOMETRY", "self_file"):     "PREPROCESS",    # 2026-11-15
 }
 
-#: Keys renamed in place (2026-11-19, developer; ``docs/WINDOW_CONTROLS.md``
-#: section 6): every fit flag is ``fit_`` plus the parameter it controls, and
+#: Keys renamed in place (2026-11-19): every fit flag is ``fit_`` plus the parameter it controls, and
 #: plume quantities are named ``plume...``.  Old names are read, with a
 #: warning, by :func:`migrate_renamed_keys`, in whichever section they stand.
 #: ``fit_gas_temp`` (layer) and ``fit_tplume`` (emission) become one key.
@@ -70,6 +69,7 @@ RENAMED_KEYS: dict[str, str] = {
     "fit_aero_composition": "fit_wt",
     "model_gas_emission":   "model_plume_emission",
     "nu_shift":             "shift",
+    "min_signal":           "min_sun_fraction",      # 2026-12-07
 }
 
 # Column at which inline comments start in the written file

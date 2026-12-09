@@ -1,5 +1,5 @@
 """
-Tests for M2: the command line, the run folder, emission reference caching and
+Tests for M2: the command line, the results folder, emission reference caching and
 the config guards.
 
 The CLI tests replace ``prepare_run`` / ``stream_run`` with synthetic stand-ins
@@ -30,7 +30,7 @@ from plumeIR.config.objects import (
 from plumeIR.config.parser import read_config
 from plumeIR.exceptions import ConfigError, FitError
 from plumeIR.output import (
-    RunInfo, make_run_dir, run_summary, write_results,
+    RunInfo, make_results_dir, run_summary, write_results,
 )
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
 from plumeIR.pipeline import RunSetup, stream_run, warn_experimental
@@ -169,13 +169,13 @@ class TestCommandLine:
         setup = _replace(_fake_setup(), preprocess_report=report)
         monkeypatch.setattr(cli, "prepare_run", lambda cfg, **kw: setup)
         monkeypatch.setattr(cli, "stream_run", lambda *a, **k: pytest.fail("fitted"))
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_layer_ini(tmp_path)), "--preprocess-only",
                          "--output-dir", str(out)]) == 0
-        run_dir = _only_run_dir(out)
-        assert (run_dir / "preprocess.csv").is_file()
-        assert not (run_dir / "results_long.csv").exists()
-        summary = (run_dir / "summary.txt").read_text()
+        results_dir = _only_run_dir(out)
+        assert (results_dir / "preprocess.csv").is_file()
+        assert not (results_dir / "results_long.csv").exists()
+        summary = (results_dir / "summary.txt").read_text()
         assert "no fits" in summary and "preprocess      background off" in summary
         assert "registration    eps median -1.5000e-04" in summary
 
@@ -185,31 +185,31 @@ class TestCommandLine:
 
     def test_run_writes_the_run_folder(self, tmp_path, patched_cli):
         cfg = _layer_ini(tmp_path)
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         code = cli.main([str(cfg), "--parallel", "--workers", "3",
                          "--output-dir", str(out), "--recompute"])
         assert code == 0
         assert patched_cli["parallel"] is True and patched_cli["n_workers"] == 3
         assert patched_cli["recompute"] is True
 
-        run_dir = _only_run_dir(out)
-        assert run_dir.name.startswith("run_")
+        results_dir = _only_run_dir(out)
+        assert results_dir.name.startswith("run_")
         for name in ("config.ini", "results_long.csv", "results_wide.csv",
                      "summary.txt", "run.log"):
-            assert (run_dir / name).is_file(), name
+            assert (results_dir / name).is_file(), name
 
-        long = pd.read_csv(run_dir / "results_long.csv")
+        long = pd.read_csv(results_dir / "results_long.csv")
         assert set(long.parameter) == {"poly0", "SO2"}
-        wide = pd.read_csv(run_dir / "results_wide.csv", index_col=0)
+        wide = pd.read_csv(results_dir / "results_wide.csv", index_col=0)
         assert list(wide.columns) == ["SO2"]
         np.testing.assert_allclose(wide["SO2"].to_numpy(), [1e15, 2e15, 3e15])
 
         # The written config is the config as run: it rebuilds to the same objects.
-        rebuilt = build_from_raw(read_config(run_dir / "config.ini"), base_dir=run_dir)
+        rebuilt = build_from_raw(read_config(results_dir / "config.ini"), base_dir=results_dir)
         assert rebuilt["windows"] == patched_cli["cfg"]["windows"]
         assert rebuilt["geometry"] == patched_cli["cfg"]["geometry"]
 
-        summary = (run_dir / "summary.txt").read_text()
+        summary = (results_dir / "summary.txt").read_text()
         assert "spectra loaded  3" in summary
         assert "3/3 (100.0%)" in summary
         assert "max_opd 1.03700 cm" in summary
@@ -240,10 +240,10 @@ class TestCommandLine:
         monkeypatch.setattr(cli, "stream_run", interrupted)
         code = cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(tmp_path / "r")])
         assert code == 130
-        run_dir = _only_run_dir(tmp_path / "r")
-        long = pd.read_csv(run_dir / "results_long.csv")
+        results_dir = _only_run_dir(tmp_path / "r")
+        long = pd.read_csv(results_dir / "results_long.csv")
         assert long.spectrum_id.nunique() == 1
-        assert "stopped before the end" in (run_dir / "summary.txt").read_text()
+        assert "stopped before the end" in (results_dir / "summary.txt").read_text()
         assert setup.n_spectra == 3
 
     def test_workers_requires_parallel(self, tmp_path):
@@ -253,34 +253,39 @@ class TestCommandLine:
 
     def test_analyse_after_the_run_then_inspect(self, tmp_path, patched_cli, monkeypatch):
         import plumeIR.analysis.cli as acli
-        order = []
+        order, viewed = [], []
 
-        def fake_analysis(dirs, out_dir, settings=None, *, plots=True):
+        def fake_analysis(dirs, out_dir, settings=None, *, plots=True, view=False):
             order.append(("analyse", Path(dirs[0]), Path(out_dir)))
+            viewed.append(view)
             Path(out_dir).mkdir(exist_ok=True)
             (Path(out_dir) / "analysis.txt").write_text("composition\n")
             return [Path(out_dir) / "analysis.txt"]
 
         monkeypatch.setattr(acli, "run_analysis", fake_analysis)
-        monkeypatch.setattr(cli, "inspect", lambda d: order.append(("inspect", d)) or 0)
-        out = tmp_path / "runs"
+        monkeypatch.setattr(cli, "inspect", lambda d, c=None: order.append(("inspect", d)) or 0)
+        out = tmp_path / "results"
         assert cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(out),
                          "--analyse", "--inspect"]) == 0
-        run_dir = _only_run_dir(out)
-        assert order == [("analyse", run_dir, run_dir / "analysis"), ("inspect", run_dir)]
+        results_dir = _only_run_dir(out)
+        assert order == [("analyse", results_dir, results_dir / "analysis"), ("inspect", results_dir)]
         # the folder, analysed as it is: the same call
         order.clear()
-        assert cli.main([str(run_dir), "--analyze"]) == 0
-        assert order == [("analyse", run_dir, run_dir / "analysis")]
+        assert cli.main([str(results_dir), "--analyze"]) == 0
+        assert order == [("analyse", results_dir, results_dir / "analysis")]
+        assert cli.main([str(results_dir), "--analyse", "--view"]) == 0
+        assert viewed == [False, False, True]
+        with pytest.raises(SystemExit):
+            cli.main([str(results_dir), "--inspect", "--view"])
 
     def test_failed_analysis_keeps_the_run(self, tmp_path, patched_cli):
         # the fake run has one target: a composition needs two species
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(out),
                          "--analyse"]) == 1
-        run_dir = _only_run_dir(out)
-        assert (run_dir / "results_long.csv").is_file()
-        assert "Composition analysis failed" in (run_dir / "run.log").read_text()
+        results_dir = _only_run_dir(out)
+        assert (results_dir / "results_long.csv").is_file()
+        assert "Composition analysis failed" in (results_dir / "run.log").read_text()
 
     def test_stopped_run_is_not_analysed(self, tmp_path, monkeypatch, patched_cli):
         import plumeIR.analysis.cli as acli
@@ -303,21 +308,21 @@ class TestCommandLine:
             cli.main([str(tmp_path)])
 
     def test_run_without_fits_loads_for_analysis(self, tmp_path, patched_cli):
-        from plumeIR.exceptions import RunFolderError
-        from plumeIR.output import load_run
-        out = tmp_path / "runs"
+        from plumeIR.exceptions import ResultsFolderError
+        from plumeIR.output import load_results
+        out = tmp_path / "results"
         cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(out)])
-        run_dir = _only_run_dir(out)
-        assert load_run(run_dir).fits is not None
-        (run_dir / "fits.npz").unlink()         # a run written before 2026-11-12
-        with pytest.raises(RunFolderError, match="fits.npz"):
-            load_run(run_dir)
-        run = load_run(run_dir, require_fits=False)
-        assert run.fits is None and len(run.table.df)
+        results_dir = _only_run_dir(out)
+        assert load_results(results_dir).fits is not None
+        (results_dir / "fits.npz").unlink()         # a run written before 2026-11-12
+        with pytest.raises(ResultsFolderError, match="fits.npz"):
+            load_results(results_dir)
+        stored = load_results(results_dir, require_fits=False)
+        assert stored.fits is None and len(stored.table.df)
 
     def test_config_error_creates_no_folder(self, tmp_path, patched_cli):
         cfg = _layer_ini(tmp_path, geom="no_gas : True")
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(cfg), "--output-dir", str(out)]) == 1
         assert not out.exists()
 
@@ -326,22 +331,22 @@ class TestCommandLine:
 
     def test_update_params_with_parallel_is_refused_early(self, tmp_path, patched_cli):
         cfg = _layer_ini(tmp_path, retr="update_params : True")
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(cfg), "--parallel", "--output-dir", str(out)]) == 1
         assert not out.exists()
         assert "cfg" not in patched_cli          # stopped before prepare_run
 
 
 # =============================================================================
-# Run folder
+# Results folder
 # =============================================================================
 
 class TestRunFolder:
 
     def test_make_run_dir_never_reuses_a_folder(self, tmp_path):
         when = datetime(2026, 11, 10, 12, 0, 0)
-        a = make_run_dir(tmp_path, "cfg", when)
-        b = make_run_dir(tmp_path, "cfg", when)
+        a = make_results_dir(tmp_path, "cfg", when)
+        b = make_results_dir(tmp_path, "cfg", when)
         assert a.name == "cfg_20261110-120000"
         assert b.name == "cfg_20261110-120000_2"
 
@@ -422,8 +427,21 @@ class TestRunTimeChecks:
         warn_experimental(solar, Retrieval(geometry_type=GeometryType.SOLAR,
                                            retrieval_method="oe"))
         text = caplog.text
-        assert "Solar geometry is experimental" in text
+        assert "Solar" not in text        # supported: manual tracking, MIR
         assert "Optimal estimation is experimental" in text
+
+    @pytest.mark.parametrize("tracking, wn, expected", [
+        ("manual", 2500.0, None), ("manual", 4250.0, "near infrared"),
+        ("active", 2500.0, "tracking : active")])
+    def test_solar_warns_outside_the_supported_scope(self, caplog, tracking, wn, expected):
+        caplog.set_level(logging.WARNING, logger="plumeIR")
+        window = FitWindowConfig(label="FIT0", wn_start=wn - 50, wn_stop=wn + 50,
+                                 atm_gases=("H2O",), plume_gases=(), plume_aero=(),
+                                 targets=(), polydeg=2)
+        warn_experimental(SolarGeometry(obs_height=0.5, atm_path=Path("/x.atm"),
+                                        tracking=tracking),
+                          Retrieval(geometry_type=GeometryType.SOLAR), [window])
+        assert (expected in caplog.text) if expected else not caplog.text
 
     def test_nlls_layer_does_not_warn(self, caplog):
         caplog.set_level(logging.WARNING, logger="plumeIR")

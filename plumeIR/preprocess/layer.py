@@ -28,7 +28,7 @@ pointwise, so the result within any window is the same.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -221,18 +221,8 @@ def subtract_self_emission(
     bkg = background.at(spectrum.timestamp, x=spectrum.x)
     y = clip_negatives(spectrum.y - bkg, mode=clip_mode)
 
-    return Spectrum(
-        x=spectrum.x.copy(),
-        y=y,
-        x_unit=spectrum.x_unit,
-        timestamp=spectrum.timestamp,
-        filename=spectrum.filename,
-        spec_type=spectrum.spec_type,
-        metadata=spectrum.metadata,
-        is_blackbody=spectrum.is_blackbody,
-        bb_temp=spectrum.bb_temp,
-        ils=spectrum.ils,          # instrument metadata survives preprocessing
-    )
+    # every other field (time, instrument metadata) survives preprocessing
+    return replace(spectrum, x=spectrum.x.copy(), y=y)
 
 
 def preprocess_layer(
@@ -242,7 +232,7 @@ def preprocess_layer(
     clip_mode: str = "cutoff",
 ) -> list[Spectrum]:
     """
-    Apply layer-geometry preprocessing to a run's spectra.
+    Apply layer-geometry preprocessing to the spectra of a series.
 
     Currently self-emission subtraction, controlled by
     ``PreprocessConfig.subtract_self`` (``*PREPROCESS``; in ``*GEOMETRY``

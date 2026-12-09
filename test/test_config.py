@@ -736,14 +736,46 @@ class TestBuilder:
         ps = build_from_config(cfg_path)["params"][0]
         assert "H2O_sc" not in ps
 
-    def test_emission_dt_dist_can_be_disabled(self, tmp_path):
+    def test_emission_dt_dist_can_be_held(self, tmp_path):
         atm = tmp_path / "mls.atm"
         atm.write_text("! dummy\n")
         cfg_path = tmp_path / "emis.ini"
         cfg_path.write_text(_minimal_emission_config(atm, extra_geom="fit_dt_dist : False"))
         ps = build_from_config(cfg_path)["params"][0]
-        assert "dt_dist" not in ps
-        assert "dt_prox" in ps   # still present
+        assert not ps["dt_dist"].vary
+        assert ps["dt_prox"].vary
+
+    def test_emission_held_offsets_keep_their_configured_values(self, tmp_path):
+        # Held offsets used to be left out of the set, so the forward model
+        # read 0 whatever the config said (fixed 2026-12-01).
+        atm = tmp_path / "mls.atm"
+        atm.write_text("! dummy\n")
+        cfg_path = tmp_path / "emis.ini"
+        cfg_path.write_text(_minimal_emission_config(
+            atm, extra_geom="fit_dt_prox : False\ndt_prox : 4.5\n"
+                            "fit_dt_dist : False\ndt_dist : -2.0"))
+        ps = build_from_config(cfg_path)["params"][0]
+        assert (ps["dt_prox"].vary, ps["dt_prox"].value) == (False, 4.5)
+        assert (ps["dt_dist"].vary, ps["dt_dist"].value) == (False, -2.0)
+        assert ps.unpack(np.zeros(len(ps.varied())))["dt_prox"] == 4.5
+
+    def test_emission_dt_prox_from_holds_dt_prox(self, tmp_path):
+        atm = tmp_path / "mls.atm"
+        atm.write_text("! dummy\n")
+        cfg_path = tmp_path / "emis.ini"
+        cfg_path.write_text(_minimal_emission_config(atm, extra_geom="dt_prox_from : opaque_bt"))
+        out = build_from_config(cfg_path)
+        assert out["geometry"].dt_prox_from == "opaque_bt"
+        assert not out["params"][0]["dt_prox"].vary
+
+    def test_emission_dt_prox_from_refuses_fit_dt_prox(self, tmp_path):
+        atm = tmp_path / "mls.atm"
+        atm.write_text("! dummy\n")
+        cfg_path = tmp_path / "emis.ini"
+        cfg_path.write_text(_minimal_emission_config(
+            atm, extra_geom="dt_prox_from : opaque_bt\nfit_dt_prox : True"))
+        with pytest.raises(ConfigError, match="dt_prox_from"):
+            build_from_config(cfg_path)
 
     def test_parameter_set_has_polynomial(self, tmp_path):
         cfg_text = _minimal_layer_config()

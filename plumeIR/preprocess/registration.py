@@ -36,7 +36,7 @@ nothing is decided or smoothed across the series (changed 2026-11-16): measured 
 applied, per spectrum against a 15-spectrum running median changes no column
 (×1.0000, 5-95% within ±0.1% layer, ±0.3% emission SO2) and leaves less to
 ``shift`` (its scatter 1.4-3.3× smaller), and a constant s0 is what
-``shift`` fits anyway, so the run-level choice between a pure scale and
+``shift`` fits anyway, so the series-level choice between a pure scale and
 shift + scale changed nothing either.  So the registration needs no later
 spectra, as real-time processing requires.  The fit through the origin is
 still reported, as a diagnostic of the instrument.

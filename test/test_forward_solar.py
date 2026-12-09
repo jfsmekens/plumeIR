@@ -1,7 +1,9 @@
 """
 Tests for the solar-occultation forward model.
 
-Uses synthetic vertical OD spectra (no RFM) and a synthetic ILS kernel.
+Synthetic slant tables (no RFM) and, where the line shape is not under test,
+an identity ILS.  A plane-parallel synthetic table has ``OD(x) = x·OD_vert``
+at every node, so the expected spectra are exact.
 
 Run with:  pytest test/test_forward_solar.py -v
 """
@@ -18,6 +20,7 @@ from plumeIR.config.objects import FitWindowConfig, GeometryType, SolarGeometry
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
 from plumeIR.reference.gas_lut import GasLUT
 from plumeIR.reference.reference import Reference
+from plumeIR.reference.slant_table import SlantODTable, node_elevations
 
 _WN = np.linspace(2000.0, 2200.0, 200)
 
@@ -30,23 +33,31 @@ def _band(center: float, depth: float, width: float = 10.0) -> np.ndarray:
     return depth * np.exp(-((_WN - center) / width) ** 2)
 
 
-def _solar_ref(atm_gases=("CO2", "CH4"), plume=()) -> Reference:
-    atm_gas_od = {
-        "CO2": _band(2050.0, 0.6),
-        "CH4": _band(2150.0, 0.4),
-    }
-    atm_gas_od = {g: atm_gas_od[g] for g in atm_gases}
-    atm_gas_refcol = {g: 1e21 for g in atm_gases}   # vertical total column
+def plane_table(gas: str, od_vert: np.ndarray, cont_vert: np.ndarray | None = None,
+                vcd: float = 1e21, min_elev: float = 10.0) -> SlantODTable:
+    """A plane-parallel table, ``OD(x) = x·OD_vert``, without RFM."""
+    el = np.sort(node_elevations(min_elev, 8))[::-1]                  # 90° first
+    x = 1.0 / np.sin(np.radians(el))
+    return SlantODTable(
+        gas=gas, slant_path="plane_parallel", wn=_WN, x=x, el_true=el,
+        el_apparent=el.copy(), od=x[:, None] * od_vert,
+        cont=None if cont_vert is None else x[:, None] * cont_vert,
+        scd_prior=x * vcd, vcd_prior=vcd, h_obs=0.1)
 
+
+_VERT = {"CO2": _band(2050.0, 0.6), "CH4": _band(2150.0, 0.4)}
+
+
+def _solar_ref(atm_gases=("CO2", "CH4"), plume=()) -> Reference:
+    tables = {g: plane_table(g, _VERT[g]) for g in atm_gases}
     gas_luts = {}
     for sp in plume:
         gas_luts[sp] = GasLUT(species=sp, wn=_WN,
                               temp_nodes=np.linspace(250, 320, 4),
                               od_table=np.tile(_band(2100.0, 0.5), (4, 1)),
                               ref_scd=1e17)
-
     return Reference(wn=_WN, gas_luts=gas_luts, geometry_type=GeometryType.SOLAR,
-                     atm_gas_od=atm_gas_od, atm_gas_refcol=atm_gas_refcol)
+                     slant_tables=tables)
 
 
 def _geom(**kw) -> SolarGeometry:
@@ -79,6 +90,10 @@ def _params(atm=("CO2", "CH4"), plume=(), polydeg=0):
     return ParameterSet(plist)
 
 
+def _sec(el: float) -> float:
+    return 1.0 / np.sin(np.radians(el))
+
+
 @pytest.fixture
 def no_ils(monkeypatch):
     monkeypatch.setattr(SolarForwardModel, "_make_kernel",
@@ -92,66 +107,73 @@ def no_ils(monkeypatch):
 class TestConstruction:
 
     def test_requires_atm_or_plume(self):
-        ref = Reference(wn=_WN, geometry_type=GeometryType.SOLAR)  # nothing
-        with pytest.raises(ValueError, match="atm_gas_od or plume"):
+        ref = Reference(wn=_WN, geometry_type=GeometryType.SOLAR)
+        with pytest.raises(ValueError, match="ambient or plume"):
             SolarForwardModel(ref, _params(atm=()), _geom(), _Retr(),
-                              _window(atm=()), _WN)
+                              _window(atm=()), _WN, elevation=45.0)
+
+    def test_requires_a_table_per_gas(self):
+        ref = _solar_ref(atm_gases=("CO2",))
+        with pytest.raises(ValueError, match="no slant table"):
+            SolarForwardModel(ref, _params(), _geom(), _Retr(), _window(), _WN,
+                              elevation=45.0)
+
+    def test_elevation_outside_table_raises(self):
+        with pytest.raises(ValueError, match="never extrapolated"):
+            SolarForwardModel(_solar_ref(), _params(), _geom(), _Retr(), _window(),
+                              _WN, elevation=5.0)
 
 
 # =============================================================================
-# Transmittance + airmass
+# Transmittance at an elevation
 # =============================================================================
 
 class TestTransmittance:
 
-    def _build(self, airmass=1.0):
-        ref = _solar_ref()
-        fm = SolarForwardModel(ref, _params(), _geom(), _Retr(), _window(),
-                               _WN, airmass=airmass)
+    def _build(self, elevation=90.0):
+        fm = SolarForwardModel(_solar_ref(), _params(), _geom(), _Retr(), _window(),
+                               _WN, elevation=elevation)
         return fm, fm.params
 
     def test_vertical_transmittance(self):
-        fm, params = self._build(airmass=1.0)
+        fm, params = self._build(90.0)
         F = fm.model_highres(params.p0_vector())
-        expected = np.exp(-(_band(2050, 0.6) + _band(2150, 0.4)))
+        assert np.allclose(F, np.exp(-(_VERT["CO2"] + _VERT["CH4"])), rtol=1e-9)
+
+    def test_lower_sun_absorbs_more(self):
+        fm1, p = self._build(90.0)
+        fm2, _ = self._build(30.0)
+        F1, F2 = fm1.model_highres(p.p0_vector()), fm2.model_highres(p.p0_vector())
+        assert np.all(F2 <= F1 + 1e-12)
+        i = np.argmin(np.abs(_WN - 2050.0))
+        assert F2[i] < F1[i] - 0.05
+
+    @pytest.mark.parametrize("elevation", [60.0, 33.3, 17.5, 10.2])
+    def test_plane_table_is_exact_between_nodes(self, elevation):
+        """Off-node elevations: quadratic interpolation is exact for x·OD."""
+        fm, p = self._build(elevation)
+        F = fm.model_highres(p.p0_vector())
+        expected = np.exp(-_sec(elevation) * (_VERT["CO2"] + _VERT["CH4"]))
         assert np.allclose(F, expected, rtol=1e-9)
 
-    def test_airmass_increases_absorption(self):
-        fm1, p1 = self._build(airmass=1.0)
-        fm2, p2 = self._build(airmass=2.0)
-        F1 = fm1.model_highres(p1.p0_vector())
-        F2 = fm2.model_highres(p2.p0_vector())
-        # Airmass 2 → twice the OD → deeper absorption (lower transmittance)
-        assert np.all(F2 <= F1 + 1e-12)
-        # At the CO2 band centre the difference is substantial
-        i_centre = np.argmin(np.abs(_WN - 2050.0))
-        assert F2[i_centre] < F1[i_centre] - 0.05
-
-    def test_airmass_exact_scaling(self):
-        # OD scales exactly with airmass: F(m) = exp(-m·OD_vert)
-        fm1, p = self._build(airmass=1.0)
-        fm3, _ = self._build(airmass=3.0)
-        OD_vert = -np.log(fm1.model_highres(p.p0_vector()))  # poly=1
-        F3 = fm3.model_highres(p.p0_vector())
-        assert np.allclose(F3, np.exp(-3.0 * OD_vert), rtol=1e-9)
-
     def test_column_scaling(self):
-        fm, params = self._build()
+        fm, params = self._build(40.0)
         p0 = params.p0_vector().copy()
-        i_co2 = params.varied_names().index("CO2")
-        p0[i_co2] = 2.0   # double CO2 column
+        p0[params.varied_names().index("CO2")] = 2.0
         F = fm.model_highres(p0)
-        expected = np.exp(-(2.0 * _band(2050, 0.6) + _band(2150, 0.4)))
+        expected = np.exp(-_sec(40.0) * (2.0 * _VERT["CO2"] + _VERT["CH4"]))
         assert np.allclose(F, expected, rtol=1e-9)
 
     def test_polynomial_continuum(self):
         fm, params = self._build()
         p0 = params.p0_vector().copy()
-        i_poly = params.varied_names().index("poly0")
-        p0[i_poly] = 0.8
+        p0[params.varied_names().index("poly0")] = 0.8
         F = fm.model_highres(p0)
-        T = np.exp(-(_band(2050, 0.6) + _band(2150, 0.4)))
-        assert np.allclose(F, 0.8 * T, rtol=1e-9)
+        assert np.allclose(F, 0.8 * np.exp(-(_VERT["CO2"] + _VERT["CH4"])), rtol=1e-9)
+
+    def test_slant_query_kept(self):
+        fm, _ = self._build(40.0)
+        assert fm.slant["CO2"].airmass == pytest.approx(_sec(40.0), rel=1e-12)
 
 
 # =============================================================================
@@ -159,86 +181,73 @@ class TestTransmittance:
 # =============================================================================
 
 class TestContinuumScaling:
-    """The H2O self-continuum scales as column²; the forward must apply the
-    quadratic term carried by ``atm_gas_od_cont``."""
+    """The self-continuum scales as column²; the forward applies the table's B."""
 
-    def _ref(self):
-        # H2O: linear (line+foreign) part A + self-continuum B.  od_ref = A + B.
-        A   = _band(2050.0, 0.5)                 # linear part
-        B   = 0.2 * np.ones_like(_WN)            # flat self-continuum baseline
-        od  = A + B
-        return Reference(
-            wn=_WN, geometry_type=GeometryType.SOLAR,
-            atm_gas_od={"H2O": od},
-            atm_gas_od_cont={"H2O": B},
-            atm_gas_refcol={"H2O": 1e22},
-        ), A, B
+    A = _band(2050.0, 0.5)                    # lines + foreign continuum
+    B = 0.2 * np.ones_like(_WN)               # self-continuum baseline
 
-    def _build(self, ref, airmass=1.0):
-        win    = _window(atm=("H2O",))
-        params = _params(atm=("H2O",))
-        return SolarForwardModel(ref, params, _geom(), _Retr(), win, _WN,
-                                 airmass=airmass)
+    def _build(self, cont: bool = True, elevation: float = 90.0):
+        table = plane_table("H2O", self.A + self.B, self.B if cont else None, vcd=1e22)
+        ref = Reference(wn=_WN, geometry_type=GeometryType.SOLAR,
+                        slant_tables={"H2O": table})
+        return SolarForwardModel(ref, _params(atm=("H2O",)), _geom(), _Retr(),
+                                 _window(atm=("H2O",)), _WN, elevation=elevation)
+
+    def _at(self, fm, s):
+        p0 = fm.params.p0_vector().copy()
+        p0[fm.params.varied_names().index("H2O")] = s
+        return fm.model_highres(p0)
 
     def test_apriori_exact(self):
-        # At s=1 the quadratic term vanishes (s²−s = 0) → OD = od_ref.
-        ref, A, B = self._ref()
-        fm = self._build(ref)
-        F = fm.model_highres(fm.params.p0_vector())
-        assert np.allclose(F, np.exp(-(A + B)), rtol=1e-9)
+        fm = self._build()
+        assert np.allclose(self._at(fm, 1.0), np.exp(-(self.A + self.B)), rtol=1e-9)
 
-    def test_quadratic_continuum(self):
-        # At s≠1: line part ∝ s, self-continuum ∝ s².
-        ref, A, B = self._ref()
-        fm = self._build(ref)
-        p0 = fm.params.p0_vector().copy()
-        i = fm.params.varied_names().index("H2O")
-        for s in (0.5, 1.7, 2.3):
-            p0[i] = s
-            F = fm.model_highres(p0)
-            expected = np.exp(-(s * A + s * s * B))   # exact physics
-            assert np.allclose(F, expected, rtol=1e-9), f"s={s}"
+    @pytest.mark.parametrize("s", [0.5, 1.7, 2.3])
+    def test_quadratic_continuum(self, s):
+        fm = self._build()
+        assert np.allclose(self._at(fm, s), np.exp(-(s * self.A + s * s * self.B)),
+                           rtol=1e-9)
 
-    def test_airmass_multiplies_quadratic(self):
-        # Airmass is a path-length factor: multiplies the whole OD, including
-        # the quadratic continuum term.
-        ref, A, B = self._ref()
-        fm = self._build(ref, airmass=2.0)
-        p0 = fm.params.p0_vector().copy()
-        i = fm.params.varied_names().index("H2O")
-        p0[i] = 1.5
-        F = fm.model_highres(p0)
-        expected = np.exp(-2.0 * (1.5 * A + 1.5 ** 2 * B))
-        assert np.allclose(F, expected, rtol=1e-9)
+    def test_slant_multiplies_quadratic(self):
+        fm = self._build(elevation=30.0)
+        m = _sec(30.0)
+        assert np.allclose(self._at(fm, 1.5),
+                           np.exp(-m * (1.5 * self.A + 1.5 ** 2 * self.B)), rtol=1e-9)
 
     def test_no_cont_component_is_linear(self):
-        # Without atm_gas_od_cont the forward must be plain linear s·od.
-        ref, A, B = self._ref()
-        ref.atm_gas_od_cont = {}            # drop the continuum component
-        fm = self._build(ref)
-        p0 = fm.params.p0_vector().copy()
-        i = fm.params.varied_names().index("H2O")
-        p0[i] = 2.0
-        F = fm.model_highres(p0)
-        assert np.allclose(F, np.exp(-2.0 * (A + B)), rtol=1e-9)
+        fm = self._build(cont=False)
+        assert np.allclose(self._at(fm, 2.0), np.exp(-2.0 * (self.A + self.B)), rtol=1e-9)
 
 
 # =============================================================================
-# Plume in the slant path
+# Plume: a slant column, not scaled by the elevation
 # =============================================================================
 
 class TestPlume:
 
-    def test_plume_adds_absorption_airmass_scaled(self):
+    def test_plume_is_not_airmass_scaled(self):
+        """The plume table is the line-of-sight OD."""
         ref = _solar_ref(plume=("SO2",))
         params = _params(plume=("SO2",))
-        win    = _window(plume=("SO2",))
         fm = SolarForwardModel(ref, params, _geom(plume_height=3.0, plume_temp=280.0),
-                               _Retr(), win, _WN, airmass=2.0)
+                               _Retr(), _window(plume=("SO2",)), _WN, elevation=30.0)
         F = fm.model_highres(params.p0_vector())
-        # OD_total = CO2 + CH4 + SO2 (plume), all airmass-scaled
-        OD = _band(2050, 0.6) + _band(2150, 0.4) + _band(2100, 0.5)
-        assert np.allclose(F, np.exp(-2.0 * OD), rtol=1e-9)
+        OD = _sec(30.0) * (_VERT["CO2"] + _VERT["CH4"]) + _band(2100, 0.5)
+        assert np.allclose(F, np.exp(-OD), rtol=1e-9)
+
+    def test_plume_needs_a_temperature(self):
+        ref = _solar_ref(plume=("SO2",))
+        with pytest.raises(ValueError, match="plume temperature"):
+            SolarForwardModel(ref, _params(plume=("SO2",)), _geom(), _Retr(),
+                              _window(plume=("SO2",)), _WN, elevation=30.0)
+
+    def test_reference_plume_temperature_used(self):
+        ref = _solar_ref(plume=("SO2",))
+        ref = Reference(wn=ref.wn, gas_luts=ref.gas_luts, geometry_type=GeometryType.SOLAR,
+                        slant_tables=ref.slant_tables, plume_temp=285.0)
+        fm = SolarForwardModel(ref, _params(plume=("SO2",)), _geom(), _Retr(),
+                               _window(plume=("SO2",)), _WN, elevation=30.0)
+        assert fm._plume_temp == 285.0
 
 
 # =============================================================================
@@ -248,20 +257,60 @@ class TestPlume:
 class TestCallable:
 
     def test_callable_matches_highres(self, no_ils):
-        ref = _solar_ref()
-        fm = SolarForwardModel(ref, _params(), _geom(), _Retr(), _window(),
-                               _WN, airmass=1.5)
+        fm = SolarForwardModel(_solar_ref(), _params(), _geom(), _Retr(), _window(),
+                               _WN, elevation=42.0)
         model = fm(fm.params.p0_vector())
         assert np.allclose(model, fm.model_highres(fm.params.p0_vector()), atol=1e-6)
 
     def test_synthetic_roundtrip(self, no_ils):
         from scipy.optimize import curve_fit
-        ref = _solar_ref()
         params = _params()
-        fm = SolarForwardModel(ref, params, _geom(), _Retr(), _window(),
-                               _WN, airmass=1.8)
+        fm = SolarForwardModel(_solar_ref(), params, _geom(), _Retr(), _window(),
+                               _WN, elevation=33.7)
         truth = np.array([1.02, 1.5, 0.7])   # poly0, CO2, CH4 scalings
         y = fm(truth)
-        f = fm.curve_fit_callable()
-        popt, _ = curve_fit(f, _WN, y, p0=[1.0, 1.0, 1.0])
+        popt, _ = curve_fit(fm.curve_fit_callable(), _WN, y, p0=[1.0, 1.0, 1.0])
         assert np.allclose(popt, truth, rtol=1e-4)
+
+
+# =============================================================================
+# Column references: scd, vcd, airmass
+# =============================================================================
+
+class TestColumnReferences:
+
+    def _fm(self, elevation=30.0, sigma=0.1, **geom):
+        ref = _solar_ref(plume=("SO2",))
+        params = _params(plume=("SO2",))
+        return SolarForwardModel(ref, params, _geom(plume_temp=280.0, **geom), _Retr(),
+                                 _window(plume=("SO2",)), _WN, elevation=elevation,
+                                 sigma_elev=sigma)
+
+    def test_ambient_from_the_table(self):
+        refs = self._fm().column_references()
+        r = refs["CO2"]
+        assert r.vcd_ref == pytest.approx(1e21)
+        assert r.scd_ref == pytest.approx(_sec(30.0) * 1e21, rel=1e-12)
+        assert r.airmass == pytest.approx(_sec(30.0), rel=1e-12)
+        # plane table: d ln(1/sin e)/de = cot(e), per degree
+        cot = 1.0 / np.tan(np.radians(30.0))
+        assert r.airmass_sys == pytest.approx(cot * np.radians(1.0) * 0.1, rel=1e-3)
+
+    def test_plume_slant_ref_column(self):
+        r = self._fm().column_references()["SO2"]
+        assert r.scd_ref == 1e17
+        assert r.vcd_ref == pytest.approx(1e17 * np.sin(np.radians(30.0)), rel=1e-12)
+        cot = 1.0 / np.tan(np.radians(30.0))
+        assert r.airmass_sys == pytest.approx(cot * np.radians(0.1), rel=1e-12)
+
+    def test_plume_local_elevation_above_observer(self):
+        """A plume above the observer sees the ray slightly steeper (curvature)."""
+        fm = self._fm(elevation=20.0, plume_height=5.5)        # obs_height 0.5
+        el = fm.plume_local_elevation()
+        expected = np.degrees(np.arccos(6371.5 * np.cos(np.radians(20.0)) / 6376.5))
+        assert el == pytest.approx(expected, rel=1e-12)
+        assert 20.0 < el < 20.2
+
+    def test_no_sigma_no_systematic(self):
+        refs = self._fm(sigma=0.0).column_references()
+        assert all(r.airmass_sys == 0.0 for r in refs.values())

@@ -149,7 +149,9 @@ def load_spectra(data_config) -> list:
     """
     Discover, sort, limit, and read the spectra for a :class:`DataConfig`.
 
-    Returns the spectra ordered by acquisition time, truncated to
+    Returns the spectra ordered by acquisition time, with ``time_utc`` set
+    from the ``utc_offset`` and ``clock_offset_s`` keys
+    (:func:`plumeIR.spectra.timing.assign_utc_times`), truncated to
     ``max_spec`` (the *earliest* that many, since the limit is applied after
     sorting).  Unreadable files are logged and skipped, not raised, so a single
     bad file does not abort a run.
@@ -164,6 +166,7 @@ def load_spectra(data_config) -> list:
     list[Spectrum]
     """
     from plumeIR.spectra.spectrum import read_spectrum
+    from plumeIR.spectra.timing import assign_utc_times
 
     filt = data_config.filter_string if data_config.filter_files else None
     paths = discover_spectra(
@@ -181,7 +184,8 @@ def load_spectra(data_config) -> list:
         except Exception as exc:
             logger.warning("Skipping unreadable spectrum '%s': %s", p, exc)
     logger.info("Loaded %d spectra from '%s'", len(spectra), data_config.data_dir)
-    return spectra
+    return assign_utc_times(spectra, getattr(data_config, "utc_offset", None),
+                            getattr(data_config, "clock_offset_s", 0.0))
 
 
 def explain_no_spectra(data_config) -> str:

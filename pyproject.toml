@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plumeIR"
-version = "3.0.0rc6"
+version = "3.0.0rc7"
 description = "Retrieval of volcanic and atmospheric gases and aerosols from open-path FTIR spectra"
 readme = "README.md"
 license = { text = "MIT" }
@@ -26,9 +26,11 @@ dependencies = [
     # plumeIR release (decided 2026-11-13); each run records the installed
     # versions and commits in summary.txt (plumeIR/provenance.py).
     #
-    # rfmwrapper >= 0.6.0: insertPlume's peak-normalised gradient_flag=2 and
-    # guard levels, used to validate the emission layer model.
-    "rfmwrapper>=0.6.0",
+    # rfmwrapper >= 0.7.0: the upward ray (type='zenith', path='ray') and
+    # getRayGeometry, from which the solar slant tables are built.
+    # 0.6.0 added insertPlume's peak-normalised
+    # gradient_flag=2 and guard levels, used to validate the emission model.
+    "rfmwrapper>=0.7.0",
     # [lut] pulls xarray + netCDF4.  Without them mieEODG's LUT persistence
     # fails silently (one warning line) and the H2SO4 Mie grid is rebuilt on
     # every run (~36 min) instead of once.

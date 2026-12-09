@@ -9,7 +9,7 @@ Each row (spectrum) ``x_i`` of ``p`` values (species) is modelled as
 
 with ``v_k`` a component (a source's composition, a direction in species
 space), ``t_ik`` how much of it row ``i`` holds, and ``a`` an offset per
-species and group of rows: per window (``intercept='window'``), per run or
+species and group of rows: per window (``intercept='window'``), per series or
 segment (``'group'``), or none (``'none'``).  :func:`fit_components`
 minimises ``S = Σ_i r_iᵀ Σ_i⁻¹ r_i`` (``r_i`` the residual vector of row
 ``i``) over everything: total least squares weighted by every value's error.
@@ -25,7 +25,7 @@ small system per row), then loadings and offsets given scores (one weighted
 regression per species when ``Σ_i`` is diagonal; with correlated errors the
 species are coupled and the loadings are one joint system, the offsets
 eliminated exactly, :func:`_loadings_correlated`); each step lowers ``S``.
-Nothing here knows about gases, runs or tables: it takes arrays.
+Nothing here knows about gases, series or tables: it takes arrays.
 
 Validated (2026-11-16/18, synthetic and validation data): two species equal York to 3e-10 (5e-10 with correlated errors); the
 correlated path at negligible correlation equals the diagonal one to 2e-12.

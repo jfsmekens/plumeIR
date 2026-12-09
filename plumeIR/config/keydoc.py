@@ -78,6 +78,8 @@ def _type_text(key: Key) -> str:
     text = key.type
     if key.must_exist:
         text += " (must exist)"
+    if key.keywords:
+        text += " or " + " / ".join(f"`{k}`" for k in key.keywords)
     return text
 
 

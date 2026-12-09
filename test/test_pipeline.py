@@ -127,7 +127,7 @@ def test_run_from_config_wiring(monkeypatch):
                         windows=windows, kw=kw)
         return iter([])
 
-    def fake_collect(items, windows, params, geom):
+    def fake_collect(items, windows, params, geom, dry_air=None):
         captured["items"] = list(items)
         return "RESULTS"
 
@@ -172,7 +172,7 @@ def test_stream_run_and_collect_run(monkeypatch):
 
     monkeypatch.setattr(pipeline, "iter_retrieval", fake_iter)
     monkeypatch.setattr(pipeline, "collect_results",
-                        lambda items, w, p, g: (list(items), w, p, g))
+                        lambda items, w, p, g, dry_air=None: (list(items), w, p, g))
     assert list(pipeline.stream_run(setup, sigma=0.1)) == ["A", "B"]
     assert seen["refs"] == {"FIT0": "REF::FIT0"} and seen["kw"]["sigma"] == 0.1
     items, w, p, g = pipeline.collect_run(setup, ["A"])

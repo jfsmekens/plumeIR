@@ -59,12 +59,21 @@ class DataConfig:
         Keep only files with this extension (e.g. ``'spc'``, ``'0'``).
     max_spec : int or None
         Process at most this many spectra (the earliest by acquisition time).
+    utc_offset : float or None
+        UTC offset [h] of the times as written in the files (the acquisition
+        computer's clock for MIDAC; 0 for Bruker OPUS, which writes UTC).
+        Overrides the files.  ``None``: the zone the files state, if any.
+    clock_offset_s : float
+        Drift correction of the computer clock [s], added after the zone
+        conversion.
     """
     data_dir:      Path
     filter_files:  bool = default("DATA", "filter_files")
     filter_string: str | None = default("DATA", "filter_string")
     filter_ext:    str | None = default("DATA", "filter_ext")
     max_spec:      int | None = default("DATA", "max_spec")
+    utc_offset:    float | None = default("DATA", "utc_offset")
+    clock_offset_s: float = default("DATA", "clock_offset_s")
 
 
 @dataclass(frozen=True)
@@ -196,12 +205,20 @@ class EmissionGeometry:
         the emission level was exactly degenerate with the plume column: a trace
         column with a hot plume mimics a real column at ambient, and fitted
         on real spectra it ran to its bound and collapsed the SO2 column.
-    obs_temp : float or None
-        Observer-level ambient temperature [K].  Not used in v3.0: kept for
-        the planned proximal-layer prior.
-    obs_rh : float or None
-        Observer-level relative humidity [%].  Not used in v3.0, as
-        ``obs_temp``.
+    lat, lon : float or None
+        Site position [deg]: ``lat`` for gravity with any ``sounding``,
+        ``lon`` too with ``sounding : auto``.
+    sounding : str or None
+        Adjust ``atm_path`` to the day: a sounding file, ``'auto'`` (download
+        the nearest) or ``'surface'`` (``obs_temp``, ``obs_rh``,
+        ``obs_pres``); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path`` as
+        it is.  Applied by :func:`plumeIR.pipeline.prepare_run`, which
+        replaces ``atm_path`` with the profile built.
+    sounding_max_km, sounding_max_hours : float
+        ``sounding : auto``: farthest station [km] and launch [h] accepted.
+    obs_temp, obs_rh, obs_pres : float or None
+        ``sounding : surface``: temperature [K], relative humidity over water
+        [%] and pressure [hPa] at the observer; each optional.
     fit_plume_temp : bool
         Fit ``plume_temp`` as a free parameter.  Default False — see above.
     fit_dt_prox : bool
@@ -233,9 +250,7 @@ class EmissionGeometry:
     fit_difference : bool
         Fit the difference spectrum (plume − clear sky).  Default False:
         absolute radiance is the validated retrieval.  Difference mode is not
-        supported on ``main`` (preprocessing raises); the experimental
-        implementation is parked on branch ``park/difference-mode``
-        (2026-11-10).
+        supported in v3.0 (preprocessing raises).
     use_bbt : bool
         Convert spectra to brightness temperature before fitting.
     bb_drift : bool
@@ -251,9 +266,16 @@ class EmissionGeometry:
     plume_temp:      float | None = default("GEOMETRY", "plume_temp")
     obs_temp:        float | None = default("GEOMETRY", "obs_temp")
     obs_rh:          float | None = default("GEOMETRY", "obs_rh")
+    lat:             float | None = default("GEOMETRY", "lat")
+    lon:             float | None = default("GEOMETRY", "lon")
+    sounding:        str | None = default("GEOMETRY", "sounding")
+    sounding_max_km: float = default("GEOMETRY", "sounding_max_km")
+    sounding_max_hours: float = default("GEOMETRY", "sounding_max_hours")
+    obs_pres:        float | None = default("GEOMETRY", "obs_pres")
     fit_plume_temp:  bool  = default("GEOMETRY", "fit_plume_temp")
     fit_dt_prox:     bool  = default("GEOMETRY", "fit_dt_prox")
     dt_prox:         float = default("GEOMETRY", "dt_prox")
+    dt_prox_from:    str | None = default("GEOMETRY", "dt_prox_from")
     fit_dt_dist:     bool  = default("GEOMETRY", "fit_dt_dist")
     dt_dist:         float = default("GEOMETRY", "dt_dist")
     h2o_scaling:     int   = default("GEOMETRY", "h2o_scaling")
@@ -295,12 +317,30 @@ class PreprocessConfig:
     reference_spectra : int
         Layer: the median top hull of the first this-many spectra is the
         reference for the relative scale and temperature.
+    min_sun_fraction : float
+        Solar: spectra whose sun fraction
+        (:mod:`plumeIR.preprocess.sun_fraction`; MIR 1750-3000, NIR ≥ 4000
+        cm⁻¹) is below this in any range the windows use are skipped, or
+        flagged with ``full_sun : trailing``.  0.2 measured on 2021-08-12 set
+        2: R² flat above, collapsing below.
+    full_sun : {'series', 'trailing'}
+        Solar: what the full-sun level is taken over, the whole series or the
+        ``full_sun_window`` minutes up to each spectrum.
+    full_sun_window : float
+        Length of the trailing window [min].
+    full_sun_warmup : int
+        Trailing: a fraction resting on this many spectra or fewer is marked
+        provisional.
     """
     subtract_self:       bool        = default("PREPROCESS", "subtract_self", "layer")
     self_file:           Path | None = default("PREPROCESS", "self_file")
     background:          str         = default("PREPROCESS", "background")
     registration:        str         = default("PREPROCESS", "registration")
     reference_spectra:   int         = default("PREPROCESS", "reference_spectra")
+    min_sun_fraction:    float       = default("PREPROCESS", "min_sun_fraction")
+    full_sun:            str         = default("PREPROCESS", "full_sun")
+    full_sun_window:     float       = default("PREPROCESS", "full_sun_window")
+    full_sun_warmup:     int         = default("PREPROCESS", "full_sun_warmup")
 
 
 @dataclass(frozen=True)
@@ -312,11 +352,11 @@ class SolarGeometry:
     beam attenuated by the slant atmospheric column (and an optional plume).
     Pure transmittance — no emission term.
 
-    Atmospheric LUTs are built in **vertical** geometry; the per-spectrum
-    slant path is applied as an airmass factor ``m = 1/sin(elev)`` in the
-    forward.  The airmass is a **fixed, known per-spectrum input** (from the
-    ephemeris / tracker), not a fit parameter — fitting it would be degenerate
-    with the gas column scalings.
+    Ambient gases are slant optical-depth tables against elevation, queried
+    at each spectrum's elevation.  The elevation is
+    a **fixed, known per-spectrum input** (the ephemeris at the
+    spectrum's UTC time, :mod:`plumeIR.preprocess.sun`), not a fit
+    parameter — fitting it would be degenerate with the gas column scalings.
 
     Parameters
     ----------
@@ -324,10 +364,31 @@ class SolarGeometry:
         Observer altitude above sea level [km].
     atm_path : Path
         Path to the RFM-format atmosphere profile file.
-    elev : float
-        Nominal solar elevation angle [degrees from horizontal].  Used as a
-        fallback; per-spectrum elevation comes from the ephemeris/tracker
-        (astropy integration deferred).
+    elev : float or None
+        Fixed true solar elevation [deg] for every spectrum, overriding the
+        ephemeris.  ``None``: from the ephemeris per spectrum.
+    lat, lon : float or None
+        Site latitude and longitude [deg, north and east positive]; required
+        unless ``elev`` is set.
+    min_elev : float
+        Spectra with a lower true solar elevation are skipped [deg].
+    slant_path : str
+        ``'ray_traced'`` (spherical shells with refraction) or
+        ``'plane_parallel'``: the slant tables.
+    solar_strength : float
+        Exponent on the solar line spectrum, which is always applied
+        (:mod:`plumeIR.reference.solar_spectrum`; its optical depth
+        scaled): the start value when fitted, else the held value.
+    fit_solar_strength : bool
+        Fit ``solar_strength`` per spectrum (default).
+    solar_shift : float
+        Shift [cm⁻¹] added to the solar spectrum's wavenumbers before it is
+        put on the model grid.
+    tracking : str
+        ``'manual'`` or ``'active'``: how the pointing uncertainty is
+        estimated.
+    pointing_error : float
+        1σ pointing error of an active tracker [deg].
     plume_height : float or None
         Plume centre altitude [km] if a volcanic plume is in the path.
         ``None`` for clean total-column retrievals.
@@ -336,13 +397,39 @@ class SolarGeometry:
     plume_temp : float or None
         Plume temperature [K].  ``None`` → read from the profile at
         ``plume_height`` (near thermal equilibrium for occultation).
+    sounding : str or None
+        Adjust ``atm_path`` to the day: a sounding file, ``'auto'`` (download
+        the nearest) or ``'surface'`` (``obs_temp``, ``obs_rh``,
+        ``obs_pres``); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path`` as
+        it is.  Applied by :func:`plumeIR.pipeline.prepare_run`, which
+        replaces ``atm_path`` with the profile built.
+    sounding_max_km, sounding_max_hours : float
+        ``sounding : auto``: farthest station [km] and launch [h] accepted.
+    obs_temp, obs_rh, obs_pres : float or None
+        ``sounding : surface``: temperature [K], relative humidity over water
+        [%] and pressure [hPa] at the observer; each optional.
     """
     obs_height:      float
     atm_path:        Path
-    elev:            float = default("GEOMETRY", "elev", "solar")
+    elev:            float | None = default("GEOMETRY", "elev", "solar")
+    lat:             float | None = default("GEOMETRY", "lat")
+    lon:             float | None = default("GEOMETRY", "lon")
+    min_elev:        float = default("GEOMETRY", "min_elev")
+    slant_path:      str = default("GEOMETRY", "slant_path")
+    solar_strength:  float = default("GEOMETRY", "solar_strength")
+    fit_solar_strength: bool = default("GEOMETRY", "fit_solar_strength")
+    solar_shift:     float = default("GEOMETRY", "solar_shift")
+    tracking:        str = default("GEOMETRY", "tracking")
+    pointing_error:  float = default("GEOMETRY", "pointing_error")
     plume_height:    float | None = default("GEOMETRY", "plume_height")
     plume_thickness: float | None = default("GEOMETRY", "plume_thickness")
     plume_temp:      float | None = default("GEOMETRY", "plume_temp")
+    sounding:        str | None = default("GEOMETRY", "sounding")
+    sounding_max_km: float = default("GEOMETRY", "sounding_max_km")
+    sounding_max_hours: float = default("GEOMETRY", "sounding_max_hours")
+    obs_pres:        float | None = default("GEOMETRY", "obs_pres")
+    obs_temp:        float | None = default("GEOMETRY", "obs_temp")
+    obs_rh:          float | None = default("GEOMETRY", "obs_rh")
 
 
 # =============================================================================
@@ -378,11 +465,18 @@ class Retrieval:
         parameter, likewise.  Currently only meaningful for H2SO4.  The 2D (r0, wt)
         LUT is always built regardless; this flag controls whether composition
         is varied or fixed at the ``*DEFAULTS`` value at run time.
+    fit_dual_atm : bool or tuple of str
+        Whether the ambient part (``{GAS}_atm``) of a dual gas is fitted:
+        True, False (held at the a priori), or the gases whose part is fitted.
+        Default True in layer, False in solar.
     use_babs_aero : bool
         Use absorption optical depth (Babs) rather than extinction (Bext)
         for aerosol species.
     fit_fov : bool
         Fit the instrument FOV as a free parameter.
+    stage_fov : bool
+        With ``fit_fov``, fit in two stages: ``fov`` held at its start, then
+        everything free from that solution (``retrieval.run._fit_spectrum``).
     fov : float
         A priori FOV [rad].
     fit_broad_frac, broad_frac, fit_broad_width, broad_width
@@ -415,9 +509,11 @@ class Retrieval:
 
     fit_r0:           bool | tuple[str, ...] = default("RETRIEVAL", "fit_r0")
     fit_wt:           bool | tuple[str, ...] = default("RETRIEVAL", "fit_wt")  # adds wt_{SPECIES} as a free parameter
+    fit_dual_atm:     bool | tuple[str, ...] = default("RETRIEVAL", "fit_dual_atm")
     use_babs_aero:        bool  = default("RETRIEVAL", "use_babs_aero")
 
     fit_fov:          bool  = default("RETRIEVAL", "fit_fov")
+    stage_fov:        bool  = default("RETRIEVAL", "stage_fov")
     fov:              float = default("RETRIEVAL", "fov")
     fit_broad_frac:   bool  = default("RETRIEVAL", "fit_broad_frac")
     broad_frac:       float = default("RETRIEVAL", "broad_frac")
@@ -482,6 +578,8 @@ class FitWindowConfig:
     fit_wt : bool, tuple of str or None
         Per-window override of ``RetrievalConfig.fit_wt``,
         likewise.
+    fit_dual_atm : bool, tuple of str or None
+        Per-window override of ``Retrieval.fit_dual_atm``, likewise.
     continuum_gases : tuple[str, ...]
         Gases in this window that use the 2-D (T, VMR) continuum LUT instead
         of simple linear column scaling.  Physically a property of the window,
@@ -502,6 +600,12 @@ class FitWindowConfig:
         (2690-2830 cm⁻¹) fits the ambient temperature without following the
         plume, the CO window does not.  ``None`` (default): the window fits
         ``atm_temp`` or holds the ``atm_temp`` a priori, as its flags say.
+    shift_from : str or None
+        Label of an earlier window; each spectrum's fitted ``shift`` there is
+        this window's *starting* ``shift``, which is still fitted (held at
+        that value when ``fit_shift`` is False).  For a window whose shift
+        can lock onto a wrong solution from the a priori (solar set 2, N2O
+        window, 2026-12-01).  ``None`` (default): the a priori ``shift``.
     tracer : str or None
         Layer only, the ``*PATH`` window only: the ambient gas whose fitted
         column measures the path (:mod:`plumeIR.path_tracer`).  ``None`` for
@@ -532,9 +636,11 @@ class FitWindowConfig:
     model_plume_emission: bool | None = None
     fit_r0:             bool | tuple[str, ...] | None = None
     fit_wt:             bool | tuple[str, ...] | None = None
+    fit_dual_atm:       bool | tuple[str, ...] | None = None
     continuum_gases:    tuple[str, ...] = ()
     plume_temp_from:    str | None = None
     atm_temp_from:      str | None = None
+    shift_from:         str | None = None
     tracer:             str | None = None
 
     @property
@@ -618,9 +724,13 @@ class PlotConfig:
         as the column the ambient air alone would give (layer geometry only).
     rh : float or None
         Relative humidity at collection [%], for the H2O background.
+    color_by : str or None
+        Colour of the ratio panels' points: a quantity's name
+        (``plumeIR.quantities``) or ``species``; one fixed colour when ``None``.
     """
     ratios:     tuple[tuple[str, str], ...] = ()
     scroll:     int = default("PLOT", "scroll")
     regression: str = default("PLOT", "regression")
     background: dict[str, float] = field(default_factory=dict)
     rh:         float | None = default("PLOT", "rh")
+    color_by:   str | None = default("PLOT", "color_by")

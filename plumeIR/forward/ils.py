@@ -643,7 +643,7 @@ def make_ils(
     # displacement is left to the wavenumber registration and ``shift``,
     # which absorb any shift.  With the shift in the kernel, ``fov`` carried
     # width and position at once, so a window's ``fov`` and ``shift`` were
-    # partly collinear and the run's wavenumber scale ε was hidden inside
+    # partly collinear and the series' wavenumber scale ε was hidden inside
     # ``fov`` (measured: the displacement shift − ν·fov²/16 is ε·ν across
     # seven layer windows).  The kernel was shifted exactly, by a phase factor
     # on the interferogram, from 2026-11-14 (ILS decision 10) until this.

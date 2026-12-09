@@ -72,6 +72,37 @@ def r_squared(measured: np.ndarray, model: np.ndarray) -> float:
 
 
 @dataclass(frozen=True)
+class ColumnReference:
+    """
+    Per-spectrum conversion of a column-scaling parameter (solar geometry).
+
+    The fitted value ``s`` times each reference gives the quantity:
+    ``scd = s · scd_ref``, ``vcd = s · vcd_ref``.
+
+    Attributes
+    ----------
+    scd_ref : float
+        Slant column at ``s = 1`` [molec cm⁻² for gases, g m⁻² for aerosols]:
+        the a priori slant column at this spectrum's elevation (ambient
+        gases), or the parameter's own reference column (plume).
+    vcd_ref : float
+        Vertical column at ``s = 1``: the a priori vertical column (ambient),
+        or ``scd_ref · sin(el_local)`` for the plume, ``el_local`` the ray's
+        local elevation at ``plume_height`` (thin, horizontally homogeneous
+        layer).
+    airmass : float
+        ``scd_ref / vcd_ref``.
+    airmass_sys : float
+        Relative 1σ systematic error of ``airmass`` (and so of ``vcd``) from
+        the elevation's uncertainty; the slant column carries none.
+    """
+    scd_ref:     float
+    vcd_ref:     float
+    airmass:     float
+    airmass_sys: float
+
+
+@dataclass(frozen=True)
 class FitResult:
     """
     Outcome of one retrieval fit.
@@ -121,6 +152,11 @@ class FitResult:
         layer for display: the gas-free background polynomial × source terms +
         offset (layer, solar), or the clear sky, the model with the plume
         removed (emission).
+    column_refs : dict of str -> ColumnReference or None
+        Per-spectrum column conversions by parameter name
+        (``ForwardModel.column_references``), attached by the run layer; solar
+        only.  Where a parameter has one, the results table takes ``scd``
+        from it instead of the parameter's fixed ``ref_column``.
     """
 
     success:      bool
@@ -140,6 +176,7 @@ class FitResult:
     averaging_kernel: np.ndarray | None = None
     dof:              float | None = None
     continuum:        np.ndarray | None = None
+    column_refs:      dict | None = None
 
     @property
     def residual(self) -> np.ndarray:
@@ -184,6 +221,14 @@ COL_VALUE    = "value"
 COL_ERROR    = "error"
 COL_SCD      = "scd"
 COL_SCD_ERR  = "scd_error"
+COL_VCD      = "vcd"           # vertical column (solar; NaN elsewhere)
+COL_VCD_ERR  = "vcd_error"     # its fit error
+COL_VCD_SYS  = "vcd_sys"       # its systematic error from the elevation
+COL_AIRMASS  = "airmass"       # scd / vcd at s = 1 (solar)
+COL_AIRMASS_SYS = "airmass_sys"
+COL_DRY_AIR  = "dry_air"       # dry-air column above the observer (solar ambient gases)
+COL_XGAS     = "xgas_ppm"      # vcd / dry_air [ppm] (solar ambient gases)
+COL_XGAS_ERR = "xgas_ppm_error"  # its fit error
 COL_PRES     = "pres"          # P/T the retrieval used — recorded so unit
 COL_TEMP     = "temp"          # conversions (ppm·m) need no re-supplied guess
 COL_TARGET   = "is_target"
@@ -193,8 +238,10 @@ COL_R2       = "r2"            # scale-free goodness-of-fit per (spectrum, windo
 
 _COLUMNS = [
     COL_SPECTRUM, COL_WINDOW, COL_PARAM, COL_SPECIES, COL_KIND, COL_VARIED,
-    COL_VALUE, COL_ERROR, COL_SCD, COL_SCD_ERR, COL_PRES, COL_TEMP,
-    COL_TARGET, COL_SUCCESS, COL_RMSE, COL_R2,
+    COL_VALUE, COL_ERROR, COL_SCD, COL_SCD_ERR,
+    COL_VCD, COL_VCD_ERR, COL_VCD_SYS, COL_AIRMASS, COL_AIRMASS_SYS,
+    COL_DRY_AIR, COL_XGAS, COL_XGAS_ERR,
+    COL_PRES, COL_TEMP, COL_TARGET, COL_SUCCESS, COL_RMSE, COL_R2,
 ]
 
 _GAS_KINDS = ("GAS_ATM", "GAS_PLUME")
@@ -237,7 +284,7 @@ def _rename_legacy_aerosols(df: pd.DataFrame) -> pd.DataFrame:
     Rows of a former aerosol name (``H2SO4``, ``HNO3``, until 2026-11-17),
     renamed to the current one (``H2SO4_aq``, ``HNO3_aq``), with its ``r0_`` /
     ``wt_`` parameters.  Only aerosol rows (``kind`` ``AERO_PLUME``) are
-    touched: gas ``HNO3`` keeps its name.  Keeps old run folders readable
+    touched: gas ``HNO3`` keeps its name.  Keeps old results folders readable
     against their configs, which the parser renames the same way.
     """
     if COL_KIND not in df or COL_SPECIES not in df:
@@ -261,7 +308,7 @@ def _rename_legacy_parameters(df: pd.DataFrame) -> pd.DataFrame:
     Rows of a former parameter name (``gas_temp``, ``gasE_temp``,
     ``nu_shift``, until 2026-11-19) under the current one (``plume_temp``,
     ``plumeE_temp``, ``shift``; :data:`~plumeIR.constants.LEGACY_PARAMETER_NAMES`),
-    in the parameter and species columns.  Keeps old run folders readable
+    in the parameter and species columns.  Keeps old results folders readable
     against the renamed code, as their configs are by the parser.
     """
     if COL_PARAM not in df:
@@ -284,6 +331,31 @@ def _species_of(name: str) -> str:
         if name.startswith(prefix):
             return name[len(prefix):]
     return name
+
+
+def xgas_column(species: str) -> str:
+    """Wide-table column of a gas's Xgas [ppm]: ``X<species>_ppm``."""
+    return "X" + species.removesuffix(DUAL_ATM_SUFFIX) + "_ppm"
+
+
+def _dry_air_for(fr: FitResult, window: FitWindowConfig | None,
+                 dry_air: object | None) -> float:
+    """
+    The dry-air column [molec cm⁻²] for one fit, NaN without ``dry_air`` or
+    per-spectrum column references (geometries other than solar).
+
+    The H2O term takes the fit's own H2O vertical column where the window
+    fits H2O as an ambient gas, else the profile's (``dry_air.h2o_prior``).
+    """
+    if dry_air is None or not fr.column_refs:
+        return np.nan
+    h2o = dry_air.h2o_prior
+    if window is not None and "H2O" in window.atm_gases:
+        name = window.atm_name("H2O")
+        ref = fr.column_refs.get(name)
+        if ref is not None and name in fr.values:
+            h2o = float(fr.values[name]) * ref.vcd_ref
+    return float(dry_air.dry(h2o))
 
 
 def _is_column_scaling(param: Parameter) -> bool:
@@ -319,6 +391,7 @@ class ResultsTable:
         windows:    dict[str, FitWindowConfig],
         param_sets: dict[str, ParameterSet],
         geometries: dict[str, object] | None = None,
+        dry_air:    object | None = None,
     ) -> "ResultsTable":
         """
         Build a table from a flat list of FitResults.
@@ -336,6 +409,12 @@ class ResultsTable:
         geometries : dict[str, object] or None
             Geometry by window label — supplies the P/T the retrieval used, so
             ppm·m conversion needs no re-supplied values.  Optional.
+        dry_air : DryAirColumn or None
+            The air above the observer (``plumeIR.atmosphere.column``), for
+            Xgas: every ambient gas of a solar fit then gets ``dry_air`` (the
+            dry-air column, less that fit's H2O vertical column, or the
+            profile's where the window does not fit H2O), ``xgas_ppm``
+            (``vcd / dry_air``) and its fit error.  None: those columns are NaN.
         """
         geometries = geometries or {}
         rows: list[dict] = []
@@ -345,6 +424,7 @@ class ResultsTable:
             geom    = geometries.get(fr.window_label)
             targets = set(wcfg.targets) if wcfg is not None else set()
             varied  = set(fr.varied_names)
+            c_dry   = _dry_air_for(fr, wcfg, dry_air)
 
             # Record EVERY parameter (varied and fixed): value always; error
             # only for varied params.  Fixed temps / poly / spectral are part
@@ -359,7 +439,20 @@ class ResultsTable:
                 err_val = np.nan if error is None else float(error)
 
                 scd = scd_err = np.nan
-                if param is not None and _is_column_scaling(param):
+                vcd = vcd_err = vcd_sys = airmass = airmass_sys = np.nan
+                dry = xgas = xgas_err = np.nan
+                ref = (fr.column_refs or {}).get(name)
+                if ref is not None:
+                    # Solar: per-spectrum references.
+                    scd, scd_err = value * ref.scd_ref, err_val * ref.scd_ref
+                    vcd, vcd_err = value * ref.vcd_ref, err_val * ref.vcd_ref
+                    vcd_sys = abs(vcd) * ref.airmass_sys
+                    airmass = ref.airmass
+                    airmass_sys = ref.airmass * ref.airmass_sys
+                    if param is not None and param.kind is ParameterKind.GAS_ATM:
+                        dry = c_dry
+                        xgas, xgas_err = 1e6 * vcd / dry, 1e6 * vcd_err / dry
+                elif param is not None and _is_column_scaling(param):
                     scd = value * param.ref_column
                     scd_err = err_val * param.ref_column     # NaN propagates
 
@@ -378,6 +471,14 @@ class ResultsTable:
                     COL_ERROR:    err_val,
                     COL_SCD:      scd,
                     COL_SCD_ERR:  scd_err,
+                    COL_VCD:      vcd,
+                    COL_VCD_ERR:  vcd_err,
+                    COL_VCD_SYS:  vcd_sys,
+                    COL_AIRMASS:  airmass,
+                    COL_AIRMASS_SYS: airmass_sys,
+                    COL_DRY_AIR:  dry,
+                    COL_XGAS:     xgas,
+                    COL_XGAS_ERR: xgas_err,
                     COL_PRES:     pres,
                     COL_TEMP:     temp,
                     COL_TARGET:   _species_of(name) in targets,
@@ -503,6 +604,34 @@ class ResultsTable:
         src = self.targets() if targets_only else self.df
         return src.pivot_table(index=COL_SPECTRUM, columns=COL_SPECIES,
                                values=quantity, aggfunc="first")
+
+    def xgas(self) -> pd.DataFrame:
+        """
+        Xgas of each target ambient gas, per spectrum (solar).
+
+        Columns, for gas ``G``: ``XG_ppm`` and ``XG_ppm_err``, from the
+        window where ``G`` is a target.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Indexed by ``spectrum_id``; empty when no target has an Xgas
+            (other geometries, or a table without the columns).
+        """
+        if COL_XGAS not in self.df:
+            return pd.DataFrame(index=pd.Index([], name=COL_SPECTRUM))
+        t = self.targets()
+        t = t[(t[COL_KIND] == ParameterKind.GAS_ATM.name)
+              & np.isfinite(t[COL_XGAS].astype(float))]
+        frames = []
+        for name in pd.unique(t[COL_SPECIES]):
+            rows = t[t[COL_SPECIES] == name].set_index(COL_SPECTRUM)
+            frames.append(pd.DataFrame({
+                xgas_column(name): rows[COL_XGAS].astype(float),
+                xgas_column(name) + "_err": rows[COL_XGAS_ERR].astype(float)}))
+        if not frames:
+            return pd.DataFrame(index=pd.Index([], name=COL_SPECTRUM))
+        return pd.concat(frames, axis=1)
 
     def aerosol_components(self) -> pd.DataFrame:
         """

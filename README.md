@@ -1,6 +1,6 @@
 # plumeIR
 
-> **Pre-release (3.0.0rc6).** This is a preview of plumeIR v3 on the
+> **Pre-release (3.0.0rc7).** This is a preview of plumeIR v3 on the
 > `v3-preview` branch, published so it can be tried before release. Results
 > and config keys may still change. The stable version is v2.0, on `main`
 > and at tag `v2.0`.
@@ -23,10 +23,7 @@ changed retrieved columns ([CHANGELOG.md](CHANGELOG.md)).
 - [What v3.0 supports](#what-v30-supports)
 - [Installation](#installation)
 - [Quick start](#quick-start)
-- [The command line](#the-command-line)
-- [Config files](#config-files)
-- [Output](#output)
-- [Composition analysis](#composition-analysis)
+- [Documentation](#documentation)
 - [Validation](#validation)
 - [Citing](#citing)
 - [Licence](#licence)
@@ -40,18 +37,20 @@ changed retrieved columns ([CHANGELOG.md](CHANGELOG.md)).
 |---|---|---|
 | `layer` | a plume in front of a hot source (lava, a lamp), single-beam spectra, mid-infrared windows | source × plume transmittance × ambient transmittance × polynomial, optional plume gas self-emission |
 | `emission` | an upward-looking spectrometer viewing a plume against cold sky, absolute calibrated radiance (thermal infrared) | two atmospheric layers (below and above the plume) from one RFM run per water-vapour scaling, plume gases and aerosols in between |
+| `solar` | a spectrometer following the sun through a plume, single-beam spectra, mid-infrared windows | solar continuum (polynomial) × solar line spectrum × ambient transmittance along the ray-traced slant path at the sun's elevation for each spectrum × plume transmittance |
 
 **Supported**
 - NLLS retrieval (`scipy.optimize`), fitting spectra one after another or in parallel.
 - MIDAC (`.spc`) and Bruker OPUS instruments. ILS settings (maximum OPD, apodisation) are read from the files.
+- Solar occultation: plume gas columns and ratios in mid-infrared windows. Checked on one day, one eruption and one hand-tracked MIDAC. Columns read low when part of the sun is out of view, for a reason not yet known, so those spectra are marked and each ratio is also given from full-sun spectra alone; very thin plumes have an error floor ([config guide](docs/CONFIG_GUIDE.md), section 3.3). Needs the ACE-FTS solar atlas, which you download yourself (see [The solar line spectrum](#the-solar-line-spectrum)).
 - Plume aerosols with Mie optical properties: sulphuric acid, volcanic ash and the other entries of mieEODG's refractive-index database.
-- A command-line program with a live display of the fits, the column time series and the gas-ratio regressions. A finished run can be reopened in an inspector.
-- A composition analysis of finished runs: gas ratios, molar and mass fractions, and how they change through the run.
+- A command-line program with a live display of the fits, the column time series and the gas-ratio regressions. A finished series can be reopened in an inspector.
+- A composition analysis of finished series: gas ratios, molar and mass fractions, and how they change through the series.
 
-**Shipped but experimental** (solar, optimal estimation and dual gases log a warning at run time)
-- Solar occultation geometry: the forward model and references are built, but there is no preprocessing and it has never been run on real solar data.
+**Shipped but experimental** (near-infrared or tracker-fed solar, optimal estimation and dual gases log a warning at run time)
+- Solar occultation beyond plume columns and ratios: Xgas and its excess over a background (ΔX), untested on spectra outside a plume and with XN2O differing by 15% between windows; near-infrared windows; active sun trackers; Bruker spectra.
 - Optimal estimation (`retrieval_method : oe`): works, but how to specify priors is still open.
-- Layer geometry only: a gas fitted in both the ambient air and the plume (`{GAS}_atm` + `{GAS}`), and a plume temperature passed from one fit window to the next (`plume_temp_from`).
+- A gas fitted in both the ambient air and the plume (`{GAS}_atm` + `{GAS}`; layer and solar), and a plume temperature passed from one fit window to the next (`plume_temp_from`; layer).
 
 **Not in v3.0**
 - Fitting the difference between plume and clear-sky radiance (`fit_difference`): refused at config time.
@@ -93,15 +92,22 @@ pip install "mieEODG[lut] @ git+https://github.com/jfsmekens/mieEODG.git"
 The `[lut]` extra (xarray, netCDF4) is required: without it mieEODG cannot
 save its aerosol tables, and rebuilds them on every run.
 
-Then install plumeIR from a copy of this repository, with the Bruker reader:
+Then install plumeIR, with the Bruker reader (leave out `[bruker]` if you only
+use MIDAC files):
 
 ```bash
-pip install "./plumeIR[bruker]"
+pip install "plumeIR[bruker] @ git+https://github.com/jfsmekens/plumeIR.git@v3-preview"
 ```
 
-where `./plumeIR` is the folder holding this README. Leave out `[bruker]` if
-you only use MIDAC files. To work on the code, install it in editable mode
-instead: `pip install -e ".[bruker,test]"` from inside the folder.
+That does not include the `examples/` folder and the documentation. To get
+them, clone the preview branch:
+
+```bash
+git clone -b v3-preview https://github.com/jfsmekens/plumeIR.git plumeIR-v3
+```
+
+To work on the code, install the clone in editable mode instead:
+`pip install -e ".[bruker,test]"` from inside it.
 
 ### Updating the companion packages
 
@@ -109,8 +115,10 @@ plumeIR asks only for a minimum version of rfmwrapper and mieEODG, so fixes
 to either reach you without a new plumeIR. To update, rerun the same command
 with `--upgrade`, e.g.
 `pip install --upgrade "git+https://github.com/jfsmekens/RFMwrapper.git"`.
+To update the plumeIR preview itself, add `--force-reinstall --no-deps` to its
+command, since pip skips a version it already has.
 Every run records the installed versions and their git commits in its
-`summary.txt` ([Output](#output)), so a result can always be traced to the
+`summary.txt` ([Output](docs/USAGE.md#output)), so a result can always be traced to the
 code that made it.
 
 ### Setting up RFM
@@ -142,26 +150,39 @@ python -m rfmwrapper configure
 Or set the environment variable `RFM_DIR` (and `HITRAN_PATH` if the line list
 is elsewhere). `python -m rfmwrapper show` prints what rfmwrapper will use.
 `plumeIR` checks this before every run. If anything is missing it stops, before
-creating a run folder, and prints what it looked for and these steps.
+creating a results folder, and prints what it looked for and these steps.
 
 If you use plumeIR, please cite RFM: Dudhia, A. (2017), The Reference Forward
 Model (RFM), *J. Quant. Spectrosc. Radiat. Transfer* **186**, 243-253.
 
+### The solar line spectrum
+
+The solar geometry models the sun's own absorption lines with the ACE-FTS
+atlas of the infrared solar spectrum, which is not distributed with plumeIR.
+Download `ace-solar-spectrum.txt` from <https://databace.scisat.ca/solarspectrum/>
+and save it as `~/.plumeIR/data/solar/ace-solar-spectrum.txt`. A solar run
+without it stops with these instructions, before creating a results folder. Each run's `summary.txt` records
+the file, its checksum and its citation: Hase, F., Wallace, L., McLeod,
+S. D., Harrison, J. J. and Bernath, P. F. (2010), The ACE-FTS atlas of the
+infrared solar spectrum, *J. Quant. Spectrosc. Radiat. Transfer* **111**,
+521-528.
+
 ## Quick start
 
-The `examples/` folder holds one config per geometry: `layer.ini` (MIDAC,
-layer geometry, five fit windows: SO2, HCl, sulphate and water aerosol in the
-thermal infrared, CO with CO2 and H2O, HF; and a `*PATH` window whose ambient CH4
-checks the path length; the
-plume temperature fitted in the SO2 window and passed to the others, the
-ambient temperature held at the measured value; `polydeg : 2` throughout, as
-in v2) and `emission.ini` (Bruker,
-emission geometry, SO2 with sulphate and ash aerosol). Both are explained in
-[docs/CONFIG_GUIDE.md](docs/CONFIG_GUIDE.md). The spectra they were validated
-on (2021-08-11 MIDAC, 2019-09-11 Bruker) are not in this repository; they are
-archived on Zenodo alongside the release.
+The `examples/` folder holds one config per geometry:
+
+| Config | Measurement | Retrieves |
+|---|---|---|
+| `layer.ini` | MIDAC, a plume in front of lava | SO2, HCl, CO, CO2, H2O, HF and aerosol, in five fit windows, and a check of the path length |
+| `emission.ini` | Bruker, a plume against the sky | SO2, sulphate and ash |
+| `solar.ini` | MIDAC, the sun through a plume | SO2 and HCl, and ambient N2O as a check |
+
+The spectra they were validated on are not in this repository; they will be
+archived on Zenodo with the v3.0 release.
 <!-- Developer: add the example-data record's DOI here at publication. -->
-Set `data_dir` in each to the folder holding your spectra, then:
+Copy the config closest to your measurement, set `data_dir` to the folder
+holding your spectra and the `*GEOMETRY` values to your setup ([config
+guide](docs/CONFIG_GUIDE.md)), then:
 
 ```bash
 plumeIR examples/layer.ini --plot
@@ -171,203 +192,57 @@ The first run builds the references (RFM and Mie calculations), which takes
 minutes to tens of minutes; they are cached in `~/.plumeIR/cache/` and later
 runs load them in seconds. The `--plot` window shows each fit, the target
 columns and the gas ratios as spectra are fitted, and turns into the inspector
-when the run ends. Results go to `plumeIR_runs/layer_<date>-<time>/`.
+when the run ends. Results go to `plumeIR_results/layer_<date>-<time>/`.
 
-To fit in parallel and save figures without opening a window:
-
-```bash
-plumeIR examples/emission.ini --parallel --save-plots
-```
-
-To reopen a finished run and step through its spectra:
-
-```bash
-plumeIR plumeIR_runs/emission_20261113-101500 --inspect
-```
-
-To analyse the plume composition of a run as it finishes, add `--analyse`; for
-a run already on disk, use `plumeIR analyse` ([Composition
-analysis](#composition-analysis)):
-
-```bash
-plumeIR examples/layer.ini --parallel --analyse
-```
-
-```bash
-plumeIR analyse plumeIR_runs/layer_20261113-101500
-```
-
-## The command line
-
-```
-plumeIR CONFIG [--parallel [--workers N]] [--output-dir DIR] [--recompute]
-               [--plot] [--save-plots] [--redraw-interval SECONDS] [--inspect]
-               [--analyse] [--preprocess-only]
-plumeIR RUN_FOLDER [--analyse] [--inspect]
-plumeIR analyse RUN_FOLDER [RUN_FOLDER ...] [options]
-```
-
-`python -m plumeIR` is the same program.
-
-| Option | Effect |
+| To | Use |
 |---|---|
-| `--parallel` | fit spectra in a process pool (not with `update_params`) |
-| `--workers N` | pool size (default: one per CPU) |
-| `--output-dir DIR` | parent of the run folder (default `./plumeIR_runs`) |
-| `--recompute` | rebuild the references instead of loading them from the cache |
-| `--plot` | live window: fits, column time series, gas ratios |
-| `--save-plots` | write the canvas and final figures, and the preprocessing figures, to the run folder; without `--plot`, no window opens. With `--preprocess-only`, only the preprocessing figures |
-| `--redraw-interval SECONDS` | redraw (and save a frame) at most this often, default 1 s; 0 redraws after every spectrum |
-| `--inspect` | step through a run's fits in a window (←/→, PgUp/PgDn, Home/End, or click a point); a config is run first |
-| `--analyse` | when the run is done, write its composition analysis to `RUN_FOLDER/analysis/` with the default settings ([Composition analysis](#composition-analysis)); on a run folder, analyse it. With `--inspect`, the analysis comes first. A run stopped with Ctrl-C is not analysed |
-| `--preprocess-only` | load and preprocess the spectra, build the references, measure the whole-spectrum background and registration, write `preprocess.csv` and the summary, and fit nothing |
+| fit in parallel and save figures, with no window | `plumeIR CONFIG --parallel --save-plots` |
+| step through the fits of a results folder | `plumeIR RESULTS_FOLDER --inspect` |
+| analyse the plume composition | `plumeIR analyse RESULTS_FOLDER` |
+| plot any retrieved quantity | `plumeIR plot RESULTS_FOLDER ratio HCl:SO2` |
+| check a solar config before fitting | `plumeIR sun CONFIG` |
 
-The config is checked completely before anything runs: a mistake stops the
-run with a message naming the key, before a run folder is created. Ctrl-C
-stops a run and keeps the spectra already fitted.
+The same run from Python, without a results folder:
 
-## Config files
+```python
+from plumeIR.pipeline import run_from_config
 
-A config is a text file of sections (`*DATA`, `*MODEL`, `*GEOMETRY`,
-`*RETRIEVAL`, `*DEFAULTS`, an optional `*PLOT`, and one `*FIT0`, `*FIT1`, ...
-per spectral window), each followed by `key : value` lines.
-
-**How to write one: [docs/CONFIG_GUIDE.md](docs/CONFIG_GUIDE.md)** — what each
-section is for, which values to measure and which to leave alone, how to
-choose windows, gases and temperatures, two complete worked examples, and the
-common mistakes. **Every key in detail:
-[docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md).**
-
-> **`polydeg` is the polynomial's degree in v3. In v2 it was the number of
-> coefficients.** v2's `polydeg : 3` was a quadratic; the same line in v3 is
-> a cubic. To match a v2 config, use **`polydeg : 2`**.
-
-```
-*DATA
-data_dir      : ~/data/2021-08-11
-filter_ext    : spc
-
-*GEOMETRY
-type          : layer
-pathlength    : 1.22        # km
-...
-
-*FIT0
-fit           : True
-fit_window    : 2450, 2550
-plume_gases   : SO2
-atm_gases     : H2O, CO2
-targets       : SO2
-polydeg       : 2           # the degree: a quadratic, as v2's "3"
-
-*PLOT
-ratios        : HCl:SO2, CO2:SO2
-regression    : odr
+if __name__ == "__main__":
+    table = run_from_config("examples/layer.ini")
+    print(table.wide())
 ```
 
-The reference is generated from the key catalogue in
-`plumeIR/config/keys.py`, so it always matches the code; the guide's worked
-examples are checked against the code by the test suite.
+## Documentation
 
-Points worth knowing:
-- Paths may be relative to the config file, and may use `~` and `$VAR`. An RFM atmosphere profile can be given by name (`atm_path : mls.atm`) and is then found in `<rfm_dir>/atm`.
-- The ILS's maximum OPD and apodisation are read from the spectrum files. The field of view is fitted, starting from the instrument's nominal value.
-- A gas ratio regression (`*PLOT regression`) is Siegel (default), Theil-Sen, or `odr`. `odr` is weighted orthogonal-distance regression solved by York et al. (2004), *Am. J. Phys.* **72**, 367, weighted by both columns' fit errors. Its quoted error is scaled up by √MSWD when the points scatter more than those errors allow; the MSWD is in `summary.txt`.
-- **Reported errors are fit errors only.** A column's error comes from the fit covariance, so it assumes the forward model is exact and the residual is white noise. It contains nothing from fixed parameters (temperatures, path length, atmosphere profile), line-list intensities or calibration, and spectrally structured residuals make it too small. Treat it as a lower bound. On the layer validation data, the HCl/SO2 points scatter about 5 times more than their errors predict (MSWD 25).
-- An unknown key, or one the geometry does not use, is logged as a warning, not an error.
-
-## Output
-
-Each run writes one folder, `<output-dir>/<config name>_<YYYYmmdd-HHMMSS>/`:
-
-| File | Content |
+| Document | For |
 |---|---|
-| `config.ini` | the config as run, every path resolved to absolute |
-| `results_long.csv` | every parameter of every fit, with its error, one row per spectrum × window × parameter |
-| `results_wide.csv` | the target columns, one row per spectrum (gases in molec cm⁻², aerosols in g m⁻²) |
-| `summary.txt` | package versions and git commits, spectra loaded and fitted, the ILS, convergence and R² per window, the final gas ratios, the whole-spectrum preprocessing's run-level results |
-| `fits.npz` | every fit's measured and model spectra and its covariance, for `--inspect` and the composition analysis |
-| `preprocess.csv` | per spectrum, measured before the fits: the background and wavenumber registration, the envelope peak, the relative scale (layer) and the opaque-band air temperature (emission) (`*PREPROCESS`; not written when both products are off) |
-| `run.log` | the full log, including RFM and Mie progress |
-| `analysis/` | with `--analyse`: the composition analysis ([Composition analysis](#composition-analysis)) |
-| `preprocess.npz` | the spectra as fitted, their hulls, the background in the opaque bands and the registration's sub-band lags, for the preprocessing plots (tens of MB for a few hundred spectra) |
-| `plots/` | with `--save-plots`: the final canvas, fits, time series and ratio figures, and canvas frames; `preprocess_*.png`: spectra with hulls and bands, registration, background (layer), relative scale (layer), time series and scatter against the fitted targets |
+| [docs/USAGE.md](docs/USAGE.md) | the command line, the output files, the composition analysis, a solar walkthrough |
+| [docs/CONFIG_GUIDE.md](docs/CONFIG_GUIDE.md) | how to write a config: what to measure, how to choose windows, worked examples, common mistakes |
+| [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) | every config key |
+| [CHANGELOG.md](CHANGELOG.md) | moving from v2, and what changed in each preview |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | the code map, for contributors |
 
-## Composition analysis
+Two things to know before reading results:
 
-The analysis reads a finished run folder and refits nothing. It quotes the
-ratio of every target against a reference gas, the plume's molar fractions
-(gases) and mass fractions (gases and aerosols), and how they change through
-the run.
-
-```
-plumeIR analyse RUN_FOLDER [RUN_FOLDER ...] [--output-dir DIR] [--width W]
-                [--spectra] [--reference GAS] [--gases GAS ...]
-                [--exclude SPECIES ...] [--min-r2 R2]
-                [--no-jackknife] [--independent-errors] [--no-plots]
-```
-
-`plumeIR CONFIG --analyse` (or `plumeIR RUN_FOLDER --analyse`) runs the same
-analysis with the defaults below and writes the same files.
-
-| Option | Effect |
-|---|---|
-| `--output-dir DIR` | where to write; default `RUN_FOLDER/analysis/` for one run, required for several |
-| `--width W` | window width in minutes (default 2): the moving ratios and composition, and the pooled ratio's per-window backgrounds |
-| `--spectra` | `--width` counts spectra instead of minutes |
-| `--reference GAS` | gas the ratios are quoted against (default SO2, else the first target) |
-| `--gases GAS ...` | species to analyse (default every target of the run) |
-| `--exclude SPECIES ...` | species to leave out, e.g. an aerosol that is fitted but is not part of the plume. Never decided from the data: a species that falls as the reference gas rises can still be an emission |
-| `--min-r2 R2` | leave out spectra whose window fitted below this R² |
-| `--no-jackknife` | skip the jackknife errors (faster) |
-| `--independent-errors` | ignore the error correlation of species fitted in the same window |
-| `--no-plots` | write the tables only |
-
-Several run folders are analysed each on its own, then compared side by side.
-Runs may cover the same spectra, for example one dataset under two configs.
-
-| File | Content |
-|---|---|
-| `analysis.txt` | settings and versions; per run, each ratio three ways (the run's regression line, the pooled ratio and the all-species fit), the 5-95% range of the window ratios, the molar and mass fractions, and the number of independent sources the data supports. Also printed |
-| `ratios.csv` | per run and species: those numbers with their errors and MSWD |
-| `moving_composition.csv` | per spectrum: the ratios and fractions of its window, with errors |
-| `rank.csv` | per run and number of sources: χ², degrees of freedom, and what noise alone would give |
-| `composition*.png`, `rank.png`, `analysis_ratio_*.png`, `analysis_window_*.png` | the fractions (donut and stacked against time), the source count, and each ratio's regression and moving windows; with several runs, `composition_runs.png` and `ratios_runs.png` compare them |
-
-How to read it:
-
-- **Quote the pooled ratio.** It fits one slope through the whole run with a
-  separate background in each window. The single regression line through the
-  run is biased when the background drifts with the plume (2-5% high on the
-  layer validation run).
-- **Errors are block-jackknife errors** (one block per window), which include
-  slow variation along the run. They are 1.4-1.9 times York's errors on the
-  layer validation run.
-- **Species fitted in the same window have correlated errors.** Runs written
-  since 3.0.0rc5 store each fit's covariance, and the analysis uses it in the
-  regressions and the all-species fit. Older runs, and runs without
-  `fits.npz`, are analysed with independent errors and a warning.
-- **Aerosols are by mass.** An acid aerosol is counted as its acid content.
-  Ratios involving an aerosol are in g g⁻¹, and molar fractions cover the
-  gases only.
-- **More than one source.** The rank table reports how much a second source
-  improves the fit beyond what noise would give. A large excess means the
-  plume is not one fixed mixture, or the errors understate the scatter. The
-  single-source fractions then average over the mixtures.
-- **The errors are still fit errors** (see [Config files](#config-files)). A
-  species held at a fit bound, such as an aerosol at zero in most spectra,
-  has a linearised two-sided error, and its ratio is fragile.
+- **Reported errors are fit errors only**, a lower bound: they leave out fixed
+  parameters, line intensities and calibration ([Errors and
+  ratios](docs/USAGE.md#errors-and-ratios)).
+- **Coming from v2, `polydeg` is now the polynomial's degree**, not its number
+  of coefficients: write v2's `polydeg : 3` as `polydeg : 2`.
 
 ## Validation
 
-v3.0 has been checked on two real datasets against independent results.
+v3.0 has been checked on real datasets against independent results.
 
 | Geometry | Data | Reference | Result |
 |---|---|---|---|
 | layer, single beam | 418 MIDAC spectra against a lava source, 2021-08-11, windows SO2 / HCl / CO+CO2 | plumeIR v2 rerun with matched settings | SO2 v3/v2 1.007 (R 0.997). HCl (1.90), CO (1.69) and CO2 (1.47) differ, in part by v2's known ILS faults (CHANGELOG) |
 | emission, absolute radiance | 300 Bruker spectra, Stromboli, 2019-09-11, 750-1250 cm⁻¹, SO2 + ash + H2SO4 | the earlier emission code's fits of the same spectra | SO2 r = 0.97, v3/earlier 0.83; ash events agree in timing (r 0.85) |
+| solar | 556 hand-tracked MIDAC spectra, Geldingadalir (Fagradalsfjall), 2021-08-12, windows SO2 / HCl / N2O | an earlier solar code's fits of the same spectra | SO2 r = 0.99, v3/earlier 0.91 (1.01 without the solar line spectrum, which v3 adds); HCl/SO2 per spectrum, median 0.041 against 0.040. By York regression, HCl/SO2 0.0280 ± 0.0016 on this series and 0.0286 ± 0.0026 on a second of the same day (0.0279 and 0.0304 from full-sun spectra) |
 
-All spectra converge in both datasets. The reasons for each difference from
+All spectra converge in the layer and emission datasets; in the solar one,
+the 37 spectra with less than a fifth of the sun in view are skipped and
+every other converges. The reasons for each difference from
 v2 are given in the [CHANGELOG](CHANGELOG.md).
 
 ## Citing

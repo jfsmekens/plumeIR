@@ -7,8 +7,8 @@ generated).
 Each example is the fenced block under a "### 9.x" heading.  It is written to a
 temporary folder with ``data_dir`` pointed there, then read and validated by
 plumeIR's own parser and builder, so the guide cannot drift from the code.
-The emission example names an RFM profile and is skipped where RFM's atm
-folder is not configured.
+The emission and solar examples name an RFM profile and are skipped where
+RFM's atm folder does not hold it.
 """
 
 from __future__ import annotations
@@ -33,26 +33,28 @@ def _examples() -> dict[str, str]:
     return {title.strip(): body for title, body in found}
 
 
-def test_guide_has_both_examples():
-    assert set(_examples()) == {"9.1 Layer", "9.2 Emission"}
+def test_guide_has_every_example():
+    assert set(_examples()) == {"9.1 Layer", "9.2 Emission", "9.3 Solar"}
 
 
 @pytest.mark.parametrize("title, name", [("9.1 Layer", "layer"),
-                                         ("9.2 Emission", "emission")])
+                                         ("9.2 Emission", "emission"),
+                                         ("9.3 Solar", "solar")])
 def test_guide_example_is_the_shipped_file(title, name):
     shipped = (EXAMPLES / f"{name}.ini").read_text(encoding="utf-8")
     assert _examples()[title].rstrip("\n") == shipped.rstrip("\n")
 
 
-@pytest.mark.parametrize("title", ["9.1 Layer", "9.2 Emission"])
+@pytest.mark.parametrize("title", ["9.1 Layer", "9.2 Emission", "9.3 Solar"])
 def test_guide_example_builds(tmp_path, title):
     body = _examples()[title]
     body = re.sub(r"^data_dir\s*:.*$", f"data_dir : {tmp_path}", body, flags=re.M)
-    if "atm_path" in body:
+    profile = re.search(r"^atm_path\s*:\s*(\S+)", body, flags=re.M)
+    if profile:
         from plumeIR.config.paths import rfm_atm_dir
         atm = rfm_atm_dir()
-        if atm is None or not (atm / "mls.atm").is_file():
-            pytest.skip("RFM atm folder with mls.atm not configured")
+        if atm is None or not (atm / profile.group(1)).is_file():
+            pytest.skip(f"RFM atm folder with {profile.group(1)} not configured")
     path = tmp_path / "example.ini"
     path.write_text(body, encoding="utf-8")
     cfg = build_from_raw(read_config(path), base_dir=tmp_path)

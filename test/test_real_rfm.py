@@ -23,6 +23,8 @@ Coverage:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -387,31 +389,37 @@ def test_f2_plume_assembly_vs_direct_rfm():
 # G — solar occultation chain vs direct RFM
 # ===========================================================================
 
+def _ray_od(gas, atm_path, h_obs, wn_start, wn_stop, nperwn, elev, scaling=1.0):
+    """One upward-ray RFM run at one apparent elevation: (wn, OD, true elevation)."""
+    from plumeIR.reference.slant_table import _ray_run
+    wn, od, el_true, _ = _ray_run(gas, Path(atm_path), h_obs, wn_start, wn_stop,
+                                  nperwn, np.array([float(elev)]), scaling)
+    return wn, od[0], float(el_true[0])
+
+
 def test_g_solar_h2o_continuum_decomposition_vs_rfm():
     """
     The solar H2O column-scaling decomposition ``OD(s) = s·A + s²·B`` (A =
     lines + foreign continuum ∝ column; B = self-continuum ∝ column²) matches
     direct RFM at scalings away from the a priori, where the naive linear
-    ``s·OD_ref`` does not.  B is built exactly as ``build_solar_reference``
-    does: a second zenith run at scaling=2.
+    ``s·OD_ref`` does not.  B is built as the slant tables build it: a second
+    upward-ray run at scaling 2 (here at 90°).
     """
     import os
-    from rfmwrapper import readAtm, config as rcfg
-    from plumeIR.reference.solar_reference import _vertical_gas_od
+    from rfmwrapper import config as rcfg
 
     wn_start, wn_stop, nperwn = 1000.0, 1100.0, 5.0
     h_obs = 0.5
-    atm = readAtm(os.path.join(rcfg.get_atm_dir(), "std.atm"))
+    atm_path = os.path.join(rcfg.get_atm_dir(), "std.atm")
 
-    wn, od1 = _vertical_gas_od(atm, "H2O", h_obs, wn_start, wn_stop, nperwn, scaling=1.0)
-    _,  od2 = _vertical_gas_od(atm, "H2O", h_obs, wn_start, wn_stop, nperwn, scaling=2.0)
+    wn, od1, _ = _ray_od("H2O", atm_path, h_obs, wn_start, wn_stop, nperwn, 90.0, 1.0)
+    _,  od2, _ = _ray_od("H2O", atm_path, h_obs, wn_start, wn_stop, nperwn, 90.0, 2.0)
     B = 0.5 * (od2 - 2.0 * od1)                      # self-continuum component
 
     for s in (0.5, 1.5):
-        _, od_true = _vertical_gas_od(atm, "H2O", h_obs, wn_start, wn_stop, nperwn, scaling=s)
+        _, od_true, _ = _ray_od("H2O", atm_path, h_obs, wn_start, wn_stop, nperwn, 90.0, s)
         od_corrected = s * od1 + (s * s - s) * B     # the forward's formula
-        od_linear    = s * od1                       # naive (wrong for continuum)
-
+        od_linear    = s * od1
         # Between-line continuum baseline (where the self-continuum dominates).
         cont = (od_true <= np.percentile(od_true, 40)) & (od_true > 0)
         err_corr = np.mean(np.abs(od_corrected - od_true)[cont] /
@@ -423,17 +431,19 @@ def test_g_solar_h2o_continuum_decomposition_vs_rfm():
         assert err_lin > 10 * err_corr, f"s={s}: linear {err_lin:.2e} not ≫ corrected {err_corr:.2e}"
 
 
-def test_g_solar_forward_vs_direct_rfm(tmp_path):
+@pytest.mark.parametrize("target_elev", [90.0, 25.0])
+def test_g_solar_forward_vs_direct_rfm(tmp_path, target_elev):
     """
-    build_solar_reference → SolarForwardModel reproduces a direct RFM column.
-    At airmass = 1 and poly = 1 the forward is ``exp(−OD_vertical)``; compare
-    the recovered OD (CO2 at the a priori + H2O scaled to 1.5, exercising the
-    continuum term) to direct single-gas RFM runs summed (optical depths add).
+    build_solar_reference → SolarForwardModel reproduces a direct RFM slant
+    column at an elevation between table nodes.  With poly = 1 the forward is
+    ``exp(−OD_slant)``; compare the recovered OD (CO2 at the a priori + H2O
+    scaled to 1.5, exercising the continuum term) to direct single-gas
+    upward-ray runs summed (optical depths add), queried at the direct run's
+    own true elevation.
     """
     import os
-    from pathlib import Path
-    from rfmwrapper import readAtm, config as rcfg
-    from plumeIR.reference.solar_reference import build_solar_reference, _vertical_gas_od
+    from rfmwrapper import config as rcfg
+    from plumeIR.reference.solar_reference import build_solar_reference
     from plumeIR.forward.solar import SolarForwardModel
     from plumeIR.config.objects import (
         SolarGeometry, FitWindowConfig, Retrieval, GeometryType, ModelConfig,
@@ -443,7 +453,6 @@ def test_g_solar_forward_vs_direct_rfm(tmp_path):
     wn_start, wn_stop, nperwn, pad = 1000.0, 1100.0, 5.0, 20.0
     h_obs = 0.5
     atm_path = os.path.join(rcfg.get_atm_dir(), "std.atm")
-    atm = readAtm(atm_path)
 
     geom   = SolarGeometry(obs_height=h_obs, atm_path=Path(atm_path), elev=90.0)
     window = FitWindowConfig(
@@ -459,24 +468,135 @@ def test_g_solar_forward_vs_direct_rfm(tmp_path):
         Parameter("H2O", 1.0, True, (0, np.inf), ParameterKind.GAS_ATM, ref_column=1e22),
         Parameter("fov", 0.02, False, (0.001, 0.2), ParameterKind.SPECTRAL),
     ])
-
     ref = build_solar_reference(window, geom, retr, model, params, cache_dir=tmp_path)
-    fm  = SolarForwardModel(ref, params, geom, retr, window, ref.wn, airmass=1.0)
 
-    # H2O column scaled to 1.5 (CO2 at the a priori); poly = 1, airmass = 1.
+    # Direct RFM at the apparent elevation the table predicts for the target.
+    apparent = ref.slant_tables["CO2"].query(target_elev).elev_apparent
+    ws, we = wn_start - pad, wn_stop + pad
+    wn, od_co2, el_true = _ray_od("CO2", atm_path, h_obs, ws, we, nperwn, apparent, 1.0)
+    _,  od_h2o, _       = _ray_od("H2O", atm_path, h_obs, ws, we, nperwn, apparent, 1.5)
+    od_direct = od_co2 + od_h2o
+    assert abs(el_true - target_elev) < 2e-3
+
+    fm = SolarForwardModel(ref, params, geom, retr, window, ref.wn, elevation=el_true)
     p0 = params.p0_vector().copy()
     p0[params.varied_names().index("H2O")] = 1.5
-    F = fm.model_highres(p0)
-    od_model = -np.log(F)
-
-    # Direct RFM: single-gas vertical OD on the padded model grid; ODs add.
-    wn, od_co2 = _vertical_gas_od(atm, "CO2", h_obs, wn_start - pad, wn_stop + pad, nperwn, scaling=1.0)
-    _,  od_h2o = _vertical_gas_od(atm, "H2O", h_obs, wn_start - pad, wn_stop + pad, nperwn, scaling=1.5)
-    od_direct = od_co2 + od_h2o
+    od_model = -np.log(fm.model_highres(p0))
 
     assert od_model.shape == od_direct.shape
     rel = np.abs(od_model - od_direct) / od_direct.max()
     assert rel.max() < 2e-3, f"solar forward OD vs direct RFM, max rel {rel.max():.2e}"
+
+
+def test_g_solar_reference_is_cached(tmp_path, caplog):
+    """A second build of the same solar reference loads it from the cache (S2b-4)."""
+    import logging
+    import os
+    from rfmwrapper import config as rcfg
+    from plumeIR.reference.solar_reference import build_solar_reference
+    from plumeIR.config.objects import (
+        SolarGeometry, FitWindowConfig, Retrieval, GeometryType, ModelConfig,
+    )
+    from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
+
+    geom = SolarGeometry(obs_height=0.5, elev=90.0,
+                         atm_path=Path(os.path.join(rcfg.get_atm_dir(), "std.atm")))
+    window = FitWindowConfig(label="FIT0", wn_start=1000.0, wn_stop=1010.0,
+                             atm_gases=("CO2",), plume_gases=(), plume_aero=(),
+                             targets=("CO2",), polydeg=0)
+    retr = Retrieval(geometry_type=GeometryType.SOLAR)
+    model = ModelConfig(nperwn=5.0, model_padding=5.0, cache_dir=tmp_path)
+    params = ParameterSet([
+        Parameter("poly0", 1.0, True, (-10, 10), ParameterKind.POLYNOMIAL),
+        Parameter("CO2", 1.0, True, (0, np.inf), ParameterKind.GAS_ATM, ref_column=1e22),
+    ])
+    first = build_solar_reference(window, geom, retr, model, params, cache_dir=tmp_path)
+    with caplog.at_level(logging.INFO, logger="plumeIR.reference.reference"):
+        second = build_solar_reference(window, geom, retr, model, params, cache_dir=tmp_path)
+    assert "Loading cached Reference" in caplog.text
+    assert np.array_equal(first.slant_tables["CO2"].od, second.slant_tables["CO2"].od)
+
+
+@pytest.mark.parametrize("slant_path, tol_lo, tol_hi", [
+    ("ray_traced", -1e-4, 1e-4),            # exact to 0.01%
+    ("plane_parallel", -0.012, -0.002),     # section 4.1: CH4 ~ -0.5% at 25 deg
+])
+def test_g_solar_synthetic_recovery(tmp_path, slant_path, tol_lo, tol_hi):
+    """
+    A noise-free spectrum from a direct RFM ray
+    run through a scaled profile (no tables) is fitted back.  The ray-traced
+    tables recover the CH4 and H2O scalings to 0.01%; the plane-parallel ones
+    read them low by the curvature term.
+    """
+    import os
+    from rfmwrapper import RFM, config as rcfg, readAtm, writeAtm
+    from plumeIR.config.objects import (
+        SolarGeometry, FitWindowConfig, Retrieval, GeometryType, ModelConfig,
+    )
+    from plumeIR.ephemeris import SunObservation
+    from plumeIR.forward.base import apply_ils, apply_shift_offset, build_background_poly
+    from plumeIR.forward.solar import SolarForwardModel
+    from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
+    from plumeIR.reference.solar_reference import build_solar_reference
+    from plumeIR.retrieval.run import _fit_spectrum, build_backend
+    from plumeIR.spectra.spectrum import Spectrum, SpectrumType
+
+    std = Path(os.path.join(rcfg.get_atm_dir(), "std.atm"))
+    truth = {"CH4": 1.03, "H2O": 0.9}
+    atm = readAtm(str(std))
+    atm["header"] = np.array([h for h in np.ravel(atm["header"])
+                              if str(h).lstrip().startswith("!")])
+    for g, f in truth.items():
+        atm[g] = np.ravel(atm[g]) * f
+    truth_path = tmp_path / "truth.atm"
+    writeAtm(atm, str(truth_path))
+
+    geom = SolarGeometry(obs_height=0.5, atm_path=std, slant_path=slant_path)
+    window = FitWindowConfig(label="FIT0", wn_start=2700.0, wn_stop=2720.0,
+                             atm_gases=("H2O", "CH4"), plume_gases=(), plume_aero=(),
+                             targets=("CH4",), continuum_gases=("H2O",), polydeg=1)
+    retr = Retrieval(geometry_type=GeometryType.SOLAR, fit_fov=False, fov=0.0092,
+                     max_opd=2.058, apod_type="Triangular")
+    model = ModelConfig(nperwn=25.0, model_padding=10.0, cache_dir=tmp_path)
+    params = ParameterSet([
+        Parameter("poly0", 1.0, True, (-np.inf, np.inf), ParameterKind.POLYNOMIAL),
+        Parameter("poly1", 0.0, True, (-np.inf, np.inf), ParameterKind.POLYNOMIAL),
+        Parameter("H2O", 1.0, True, (0, np.inf), ParameterKind.GAS_ATM, ref_column=1.0),
+        Parameter("CH4", 1.0, True, (0, np.inf), ParameterKind.GAS_ATM, ref_column=1.0),
+        Parameter("fov", 0.0092, False, (0.001, 0.2), ParameterKind.SPECTRAL),
+    ])
+    ref = build_solar_reference(window, geom, retr, model, params, cache_dir=tmp_path)
+
+    ray_ref = ref if slant_path == "ray_traced" else build_solar_reference(
+        window, SolarGeometry(obs_height=0.5, atm_path=std), retr, model, params,
+        cache_dir=tmp_path)
+    apparent = ray_ref.slant_tables["CH4"].query(25.0).elev_apparent
+    step = float(np.median(np.diff(ref.wn)))
+    m = RFM(type="zenith", path="ray", wn_start=float(ref.wn[0]),
+            wn_stop=float(ref.wn[-1]) + 0.5 * step, nperwn=25.0, gas="H2O CH4",
+            elev=[apparent], h_obs=0.5, atm_path=str(truth_path), out="OPT", silent=True)
+    m.run()
+    od = m.getSpectra("opt").data[0]
+    el_true = float(m.getRayGeometry().elev_true[0])
+
+    wn_meas = np.arange(window.wn_start, window.wn_stop, 0.24107)
+    fm = SolarForwardModel(ref, params, geom, retr, window, wn_meas, elevation=el_true)
+    # The solar lines are always in a solar reference,
+    # so the truth carries the same ones.
+    hr = (build_background_poly([5e4, 0.0], ref.wn) * ref.solar_transmittance
+          * np.exp(-od))
+    y = apply_shift_offset(apply_ils(hr, fm._make_kernel(params.unpack(params.p0_vector()))),
+                           ref.wn, wn_meas, shift=0.0, offset=0.0)
+    spec = Spectrum(x=wn_meas, y=y, x_unit="wn", timestamp=None,
+                    filename=Path("syn.spc"), spec_type=SpectrumType.SBM,
+                    sun=SunObservation(el_true, np.nan, 0.263, 0.0, 1.0))
+    fr = _fit_spectrum(spec, references={"FIT0": ref}, params={"FIT0": params},
+                       windows={"FIT0": window}, geometry=geom, retrieval=retr,
+                       backend=build_backend("nlls"), sigma=None)[0]
+    rel = fr.values["CH4"] / truth["CH4"] - 1.0
+    assert tol_lo < rel < tol_hi, f"{slant_path}: CH4 {rel:+.5%}"
+    if slant_path == "ray_traced":
+        assert abs(fr.values["H2O"] / truth["H2O"] - 1.0) < 1e-4
 
 
 # ===========================================================================

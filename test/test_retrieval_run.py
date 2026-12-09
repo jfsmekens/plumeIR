@@ -207,3 +207,123 @@ def test_collect_results_orders_by_input_index():
     table = collect_results(reversed(items), windows, params, geom)
     ids = list(dict.fromkeys(table.to_dataframe()["spectrum_id"]))   # row order
     assert ids == [s.timestamp.isoformat() for s in spectra]
+
+
+# =============================================================================
+# Two-stage fit: fov held first (stage_fov)
+# =============================================================================
+
+class _RecordingBackend:
+    """Wraps the NLLS backend and records which parameters each call varies."""
+
+    def __init__(self):
+        from plumeIR.retrieval.run import build_backend
+        self.inner = build_backend("nlls")
+        self.calls: list[tuple[list[str], dict]] = []
+
+    def fit(self, forward, params, measured, **kw):
+        self.calls.append((params.varied_names(), {p.name: p.value for p in params}))
+        return self.inner.fit(forward, params, measured, **kw)
+
+
+def _fov_free_setup():
+    from dataclasses import replace
+    spectra, refs, params, windows, geom, retr, truths = _setup()
+    pset = ParameterSet([replace(p, vary=True) if p.name == "fov" else p
+                         for p in params["FIT0"]])
+    return spectra, refs, {"FIT0": pset}, windows, geom, retr
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_stage_fov_calls(staged):
+    from dataclasses import replace
+    from plumeIR.retrieval.run import _fit_spectrum
+    spectra, refs, params, windows, geom, retr = _fov_free_setup()
+    retr = replace(retr, fit_fov=True, stage_fov=staged)
+    backend = _RecordingBackend()
+    fr = _fit_spectrum(spectra[1], references=refs, params=params, windows=windows,
+                       geometry=geom, retrieval=retr, backend=backend, sigma=None)[0]
+    if not staged:
+        assert len(backend.calls) == 1 and "fov" in backend.calls[0][0]
+        return
+    (first_vary, _), (second_vary, second_start) = backend.calls
+    assert "fov" not in first_vary and "SO2" in first_vary        # stage 1: fov held
+    assert "fov" in second_vary                                   # stage 2: free
+    assert second_start["SO2"] != params["FIT0"]["SO2"].value     # starts from stage 1
+    assert fr.values["SO2"] == pytest.approx(3.5, rel=1e-3)
+    assert fr.nfev > 0
+
+
+def test_stage_fov_inert_without_free_fov():
+    """With fov held by the config there is nothing to stage: one call."""
+    from dataclasses import replace
+    from plumeIR.retrieval.run import _fit_spectrum
+    spectra, refs, params, windows, geom, retr, _ = _setup()
+    backend = _RecordingBackend()
+    _fit_spectrum(spectra[0], references=refs, params=params, windows=windows,
+                  geometry=geom, retrieval=replace(retr, stage_fov=True),
+                  backend=backend, sigma=None)
+    assert len(backend.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# dt_prox held per spectrum from the opaque-band brightness temperature
+# (GEOMETRY.dt_prox_from : opaque_bt)
+# ---------------------------------------------------------------------------
+
+class TestMeasuredDtProx:
+    """``run._measured_dt_prox``: dt_prox = BT_opaque - T(obs_height)."""
+
+    @staticmethod
+    def _params(value: float = 0.0) -> ParameterSet:
+        return ParameterSet([Parameter(name="dt_prox", value=value, vary=False,
+                                       bounds=(-20.0, 20.0),
+                                       kind=ParameterKind.TEMPERATURE)])
+
+    @staticmethod
+    def _spectrum(wn: np.ndarray, temp: float):
+        from types import SimpleNamespace
+        from plumeIR.physics import rad
+        return SimpleNamespace(wn=wn, y=rad(wn, temp))
+
+    @staticmethod
+    def _geometry(source="opaque_bt"):
+        from plumeIR.config.objects import EmissionGeometry
+        return EmissionGeometry(plume_height=1.0, plume_thickness=0.4, elev=25.0,
+                                obs_height=0.2, atm_path=Path("mls.atm"),
+                                dt_prox_from=source)
+
+    def test_offset_is_bt_minus_profile(self):
+        from types import SimpleNamespace
+        from plumeIR.retrieval.run import _measured_dt_prox
+        wn = np.arange(600.0, 1400.0, 0.25)
+        out = _measured_dt_prox(self._params(), self._spectrum(wn, 301.0),
+                                self._geometry(), SimpleNamespace(T_surface=293.5), "s")
+        assert out["dt_prox"].value == pytest.approx(7.5, abs=1e-6)
+        assert not out["dt_prox"].vary
+
+    def test_clipped_to_bounds(self):
+        from types import SimpleNamespace
+        from plumeIR.retrieval.run import _measured_dt_prox
+        wn = np.arange(1400.0, 1600.0, 0.25)          # the H2O band alone
+        out = _measured_dt_prox(self._params(), self._spectrum(wn, 330.0),
+                                self._geometry(), SimpleNamespace(T_surface=290.0), "s")
+        assert out["dt_prox"].value == 20.0
+
+    def test_off_passes_through(self):
+        from types import SimpleNamespace
+        from plumeIR.retrieval.run import _measured_dt_prox
+        base = self._params(3.0)
+        wn = np.arange(600.0, 1400.0, 0.25)
+        out = _measured_dt_prox(base, self._spectrum(wn, 301.0), self._geometry(None),
+                                SimpleNamespace(T_surface=293.5), "s")
+        assert out is base
+
+    def test_spectrum_without_opaque_band_raises(self):
+        from types import SimpleNamespace
+        from plumeIR.exceptions import FitError
+        from plumeIR.retrieval.run import _measured_dt_prox
+        wn = np.arange(750.0, 1250.0, 0.25)           # the fit window only
+        with pytest.raises(FitError, match="opaque band"):
+            _measured_dt_prox(self._params(), self._spectrum(wn, 290.0),
+                              self._geometry(), SimpleNamespace(T_surface=293.5), "s")

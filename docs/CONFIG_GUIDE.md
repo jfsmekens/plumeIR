@@ -19,8 +19,8 @@ test suite.
 > gives a cubic. See section 5.5.
 
 The quickest start is to copy one of the shipped examples
-(`examples/layer.ini`, `examples/emission.ini`) or one from section 9, and
-change it.
+(`examples/layer.ini`, `examples/emission.ini`, `examples/solar.ini`) or one
+from section 9, and change it.
 
 ---
 
@@ -37,8 +37,9 @@ filter_ext    : spc
 ```
 
 - **Sections:** `*DATA`, `*MODEL`, `*GEOMETRY`, `*RETRIEVAL`, `*DEFAULTS`,
-  the optional `*PLOT`, and one `*FIT0`, `*FIT1`, ... per fit window. Windows
-  are fitted in the order they appear.
+  the optional `*PREPROCESS` and `*PLOT`, one `*FIT0`, `*FIT1`, ... per fit
+  window, and for the layer geometry an optional `*PATH` (section 3.1).
+  Windows are fitted in the order they appear.
 - **Comments:** `#` starts a comment, but inside a value only after a space,
   so a path containing `#` is read whole.
 - **Key names** are not case-sensitive. **Values** are: `filter_string : vent`
@@ -68,8 +69,8 @@ keys.
 2. `*DATA`: where the spectra are and which files to use.
 3. `*GEOMETRY`: the physical setup, measured at collection.
 4. `*PREPROCESS`: what is done to the spectra before the fits (layer: the
-   instrument's self-emission; both geometries: the whole-spectrum preprocessing, which
-   by default only reports).
+   instrument's self-emission; layer and emission: the whole-spectrum
+   preprocessing, which by default only reports; solar: the sun fraction).
 5. `*FITn`: one section per spectral window: its range, the gases and
    aerosols in it, and the targets.
 6. `*RETRIEVAL`: usually only the instrument line shape needs a thought.
@@ -89,7 +90,7 @@ Then try it on a few spectra (`max_spec : 20` in `*DATA`) before the full run.
 |---|---|---|---|
 | `layer` | plume between the spectrometer and a hot source (lava, lamp) | single-beam intensity | validated |
 | `emission` | spectrometer looking at the sky through the plume, no source | calibrated radiance | validated |
-| `solar` | spectrometer tracking the sun through the plume | transmittance | experimental: never run on real solar data, no preprocessing |
+| `solar` | spectrometer tracking the sun through the plume | single-beam intensity (solar continuum × transmittance) | plume columns and ratios in mid-infrared windows, checked on one day of hand-tracked MIDAC spectra; Xgas, near-infrared windows and sun trackers are experimental (section 3.3) |
 
 ### 3.1 Layer geometry
 
@@ -101,9 +102,9 @@ thickness `plume_thickness` somewhere along it, in front of a hot source.
 | `pathlength` | total distance spectrometer to source [km] | the ambient gases are computed over all of it; no plume column depends on it (see below) |
 | `plume_thickness` | depth of plume along the path [km] | sets the plume's optical path; default 0.05 |
 | `atm_temp` | air temperature at collection [K] | **measure it**; see below |
-| `atm_pres` | air pressure at collection [mbar] | from a barometer, or from altitude |
+| `atm_pres` | air pressure at collection [hPa] | from a barometer, or from altitude |
 | `plume_temp` | best guess of the plume gas temperature [K] | the starting value when `plume_temp` is fitted |
-| `plume_pres` | plume pressure [mbar] | normally the same as `atm_pres` |
+| `plume_pres` | plume pressure [hPa] | normally the same as `atm_pres` |
 | `source_temp` | source temperature [K] | a priori; default 1500 K |
 | `fit_plume_temp` | fit the plume temperature | usually in the SO2 window only (section 5.6) |
 | `fit_atm_temp` | fit the ambient temperature | **usually False**; see below |
@@ -111,6 +112,14 @@ thickness `plume_thickness` somewhere along it, in front of a hot source.
 | `model_plume_emission` | add the hot gas's own emission | **thermal-infrared windows only** (section 5.7) |
 | `no_gas` | not available in v3.0 | must be False |
 | `path_tracer` | deprecated: use a `*PATH` section | see below |
+
+**The air at the instrument has a different name in each geometry family.**
+The temperature and pressure at your location at the time of measurement are
+`atm_temp` and `atm_pres` in the layer geometry (the ambient path) and
+`obs_temp` and `obs_pres` in the emission and solar geometries (the observer,
+section 3.2). They are the same measurements. Entering them under the other
+family's name is an error, so a value is never dropped silently. (One name for
+both is planned.)
 
 **Ambient temperature: measure it and keep it fixed.** `atm_temp` is the air
 temperature along the path, and a thermometer reading at collection is better
@@ -123,6 +132,7 @@ change sign. plumeIR warns about this combination when it checks the config.
 If the air temperature must be fitted, fit it in the HCl window (2690-2830),
 which measured it without following the plume; section 5.6 has the
 comparison and how to pass it to the other windows.
+
 **Path length: check it with CH4.** The distance to a lava source is often a
 guess. No plume column depends on it: the gas tables give the same optical
 depth per molecule at any path, so the fitted plume columns and R² stay the
@@ -148,11 +158,12 @@ is 1.9): the path scales inversely with it. Where CH4 is itself part of the
 scene (a seep, a mud volcano, a fire), `N2O` in a 2540-2600 cm⁻¹ window is
 the alternative: on the layer test data its series median agrees with CH4's
 (1.996 against 2.003 km), but it follows the plume more, so trust the median
-rather than single spectra. **Not yet usable as shipped:** with `fov` fitted,
-that window usually lands in a wrong minimum (R² ≈ 0.6, `fov` far above the
-other windows', smeared lines); check the window's R² before reading its
-path. The tracer may not be a plume gas or a
-target.
+rather than single spectra. Check the window's R² before reading its path:
+with an earlier, wrong maximum OPD for these files, a fitted `fov` landed in
+a wrong minimum there (R² ≈ 0.6); with the current one it fits normally
+(R² ≈ 0.96, `fov` like the other windows'). The tracer may not be a plume gas
+or a target.
+
 The `*GEOMETRY` flags apply to every window; a window can override them with
 its own `fit_atm_temp`, `fit_plume_temp` or `model_plume_emission` (section 5.6).
 
@@ -169,16 +180,18 @@ space); the plume sits between them.
 | `plume_height` | height of the plume centre [km above sea level] | |
 | `plume_thickness` | plume thickness [km] | |
 | `atm_path` | RFM atmosphere profile, e.g. `mls.atm` | a name alone is looked for in RFM's `atm` folder |
+| `sounding` | `auto`, a sounding file, or `surface` | optional: adjusts `atm_path` to the day (section 3.3). The profile matters here: on the validation data the two soundings bracketing the series moved SO2 by −13% and +16%. `dt_prox_from` reduces that |
 | `plume_temp` | leave unset | None = the ambient temperature at `plume_height`, read from the profile |
 | `fit_plume_temp` | leave False | a free plume temperature trades against the column; fitting it needs an explicit `plume_temp` |
 | `fit_dt_prox`, `dt_prox` | proximal-layer temperature offset (fitted by default) | |
+| `dt_prox_from` | `opaque_bt` to take `dt_prox` from each spectrum's opaque bands instead of fitting it | optional; on the validation data it made SO2 much less dependent on the profile. The spectra must include one of the bands (below 700 or 1450-1550 cm⁻¹) |
 | `fit_dt_dist`, `dt_dist` | distal-layer temperature offset (fitted by default) | |
 | `h2o_scaling` | how many layers the shared water scaling applies to (0-3) | default 3 |
 | `model_aero_scattering` | add aerosol single scattering | default False |
 | `bb_drift`, `clear_drift` | correct blackbody and clear-sky drift over the series | default True |
 | `use_bbt` | fit brightness temperature instead of radiance | |
 | `fit_difference` | not supported in v3.0 | must be False |
-| `obs_temp`, `obs_rh` | not used in v3.0 | |
+| `obs_temp`, `obs_rh`, `obs_pres` | the air at your location at the time of measurement [K, %, hPa] | used only with `sounding : surface`; otherwise ignored with a warning |
 
 **Emission data files.** The spectra are calibrated with two blackbody
 measurements and compared with a clear-sky spectrum, all found in the data
@@ -187,7 +200,85 @@ targets (which one is hot and which cold is read from the temperature in the
 file, not from the name), and files containing `clear` or `sky` are the
 clear-sky reference. These files are never fitted as scene spectra.
 
-### 3.3 `*PREPROCESS`: before the fits
+### 3.3 Solar geometry
+
+The spectrometer follows the sun, and every spectrum is fitted at the sun's
+true elevation at its own acquisition time: an ephemeris computes it from
+the time and the site, so the clock and the site must be right. The ambient
+gases are fitted as scalings of the profile's columns along the ray-traced
+slant path (spherical shells, refraction); the plume is a thin layer of
+slant column at `plume_height`, at the profile's temperature and pressure
+there. The solar line spectrum is always in the model.
+
+| Key | What to put | Notes |
+|---|---|---|
+| `utc_offset` (`*DATA`) | the offset of the times written in the files, in hours | required. MIDAC writes the acquisition computer's clock (e.g. 1 for a laptop on UK summer time, whatever the site's zone); Bruker writes UTC, so 0. A clock 1 h off moves the sun by several degrees in elevation; check it against your field notes |
+| `clock_offset_s` (`*DATA`) | seconds to add if the clock itself was wrong | |
+| `lat`, `lon` | site position [degrees, north and east positive] | required |
+| `obs_height` | spectrometer altitude [km above sea level] | |
+| `atm_path` | RFM profile: a climatology for the season and latitude (`sas.atm` subarctic summer, `mls.atm` mid-latitude summer, `tro.atm` tropical, ...) | |
+| `sounding` | `auto`, a sounding file, or `surface` | optional: adjusts `atm_path` to the day (download of the nearest radiosonde, a file you have, or your own `obs_temp`, `obs_rh`, `obs_pres`). Moved the columns of the test data by ≤ 1.5% |
+| `obs_pres` | air pressure at the instrument [hPa] | optional; sets the dry-air column for Xgas, otherwise the profile's pressure at `obs_height` |
+| `plume_height` | height of the **middle** of the gas [km above sea level] | the one geometric input the columns depend on (below) |
+| `plume_thickness` | plume thickness [km] | the plume's optical path in the gas tables; the columns barely depend on it |
+| `tracking` | `manual` (by hand) or `active` (a sun tracker) | manual: the pointing uncertainty is estimated per spectrum from how much of the sun is in view; active: `pointing_error`. Only manual has been run on real data |
+| `min_elev` | lowest solar elevation kept [degrees] | default 10 |
+| `slant_path` | leave `ray_traced` | `plane_parallel` is for comparison only (0.2-1% off at 20-40°) |
+| `solar_strength`, `fit_solar_strength` | leave the defaults | the solar lines' depth, fitted per spectrum. It fits 0.80-0.82 in the SO2 and N2O windows and 0.97 in the HCl window on the test data; why is not yet known |
+
+**Plume height.** The fit is in slant columns, so the height enters only
+through the pressure and temperature the plume's lines see, but that is
+enough to matter. Measured on synthetic spectra, a plume placed 1 km too
+high reads SO2 about 1.7% low and HCl 1.1-1.4% high: opposite signs, so
+HCl/SO2 moves about 3% per km. A plume spread from the ground up is
+reproduced to ≤ 0.5% by a thin layer at the middle of its depth, not at its
+top. For a low plume over flat ground a few hundred metres of error does not
+matter; for a summit plume at 3-5 km seen from below, a plume left at the
+observer's height reads 4-9% off per gas, so constrain the height
+independently (camera, trajectory, satellite).
+
+**How much sun is in view.** Each spectrum's *sun fraction* is its signal
+level (98th percentile of the single beam over 1750-3000 cm⁻¹, over
+≥ 4000 cm⁻¹ for a near-infrared window) against the full-sun level, the 95th
+percentile over the series. It is in `results_wide.csv` (`sun_fraction_mir`,
+`_nir`) and, with the spectra that were skipped, in `preprocess.csv`.
+Spectra below `*PREPROCESS min_sun_fraction` (default 0.2) are skipped: below
+it the fits break down. **Above it, columns and Xgas still fall with the sun
+fraction** (on the test data XN2O is 3% lower at 0.5-0.7 than at ≥ 0.9, 7%
+lower below 0.3, and a ratio over all spectra can be inflated by it): the
+cause is not known. So spectra below 0.9 are marked `sun_partial`, and
+`summary.txt` and `plumeIR analyse` give each ratio twice, over every
+spectrum and over full-sun spectra only. Quote absolute columns from
+spectra that are not `sun_partial`, and a ratio when the two agree.
+
+**The full-sun level without the whole series.** With `full_sun : trailing`
+it is taken over the `full_sun_window` minutes (default 60) up to each
+spectrum, so a result does not depend on later spectra. The first
+`full_sun_warmup` are then provisional, and spectra below
+`min_sun_fraction` are fitted and marked `sun_below_min` instead of skipped.
+A long cloud pulls the trailing level down, so dim spectra can then read
+near 1; use the default `series` for a finished series.
+
+**Thin plumes.** The instrument line shape alone can move SO2 by about 7e16
+and HCl by about 9e15 molec cm⁻², the same in every spectrum: 1% of SO2 on
+the thick test series, but 14% of SO2 and 30% of HCl on the thinnest (SO2
+4e17). Treat these as an error floor on columns. A ratio from a regression
+does not feel a constant offset, but needs the plume to vary by more than the
+fit error: on that thinnest series it did not, and there is no ratio to quote.
+
+**Windows.** Mid-infrared windows have been validated: SO2 2465-2540, HCl
+2690-2830, N2O 2540-2600 (its lines are too few to fix the wavenumber
+scale, so it takes its shift from the SO2 window: `shift_from : FIT0`) and
+CO 2100-2200 cm⁻¹. Near-infrared windows (beyond 4000 cm⁻¹) are untested.
+
+**Outputs.** Each target is reported as a slant column (`scd`), and the
+vertical column (`vcd`) and the airmass are added, with systematic errors
+from the pointing. Ambient gases also get Xgas, the column-averaged dry-air
+mole fraction (`xgas_ppm`); Xgas and its excess over a background in time
+(ΔX, `plumeIR analyse`) are experimental: no test dataset has spectra
+outside the plume.
+
+### 3.4 `*PREPROCESS`: before the fits
 
 Optional. What is done to the spectra after they are read and before any
 window is fitted.
@@ -196,11 +287,13 @@ window is fitted.
 |---|---|---|
 | `subtract_self` | layer: subtract the instrument's own emission | needs a spectrum with "self" in its name in the data folder, or `self_file`; default False. Emission: no effect (the blackbody calibration already removes the instrument's emission) |
 | `self_file` | layer: that spectrum, if it is named otherwise | |
+| `min_sun_fraction` | solar: the lowest sun fraction kept | default 0.2 (section 3.3); was `min_signal`, which is still read |
+| `full_sun`, `full_sun_window`, `full_sun_warmup` | solar: what full sun is measured against | leave the default `series` unless results must not depend on later spectra (section 3.3) |
 
-Both keys were in `*GEOMETRY` before; a config that still has them there is
-read, with a warning naming the new place.
+`subtract_self` and `self_file` were in `*GEOMETRY` before; a config that
+still has them there is read, with a warning naming the new place.
 
-**Whole-spectrum preprocessing** (new, 2026-11-16): before the fits, each spectrum is
+**Whole-spectrum preprocessing** (layer and emission): before the fits, each spectrum is
 measured as a whole against a synthetic spectrum the run builds once (one RFM
 run each for the ambient path and a plume, over the instrument's range;
 cached). Each product is `off`, `report` (the default: measured and written
@@ -245,8 +338,8 @@ spectra, whatever the filter says; they are used by the preprocessing.
 **If no spectra are found,** the run stops at once and says why: the folder
 does not exist or is empty, no file has the extension, the name filter
 removed every file, or only reference files matched. The most common cause
-is a `filter_string` copied from another dataset: the shipped layer example
-keeps only files containing `vent`, which matches its own dataset's names and
+is a `filter_string` copied from another dataset: the shipped emission example
+keeps only files containing `plume`, which matches its own dataset's names and
 nothing else. Change it to a string your scene files share, or set
 `filter_files : False`.
 
@@ -270,6 +363,8 @@ Windows used for the validated results:
 | layer | 2690-2830 | HCl | ambient H2O, N2O, CH4 |
 | layer | 2020-2150 | CO, CO2 | ambient N2O, H2O, CO2 |
 | emission | 750-1250 | SO2, H2SO4_aq and ash aerosol | water and other atmospheric gases from the profile |
+| solar | 2465-2540 | SO2 | ambient H2O, N2O, CH4 |
+| solar | 2690-2830 | HCl | ambient H2O, N2O, CH4 |
 
 List a gas only in windows where it has lines. N2O has none worth fitting
 in 2020-2150 or 750-1250 cm⁻¹: its fit error there exceeds its whole ambient
@@ -281,21 +376,23 @@ no target, every median ×1.0000).
 These two lists say **where a gas is**, which decides its path and
 temperature:
 
-| List | Layer geometry | Emission geometry |
-|---|---|---|
-| `atm_gases` | ambient air: over the whole `pathlength`, at `atm_temp`, `atm_pres`; each gets its own fitted column | the gases included in the RFM atmosphere; their amounts come from the profile. Only H2O is fitted (`H2O_sc`, across `h2o_scaling` layers) and O3 in the distal layer (`O3_sc`) |
-| `plume_gases` | the plume: over `plume_thickness`, at the plume temperature | the plume layer |
+| List | Layer geometry | Emission geometry | Solar geometry |
+|---|---|---|---|
+| `atm_gases` | ambient air: over the whole `pathlength`, at `atm_temp`, `atm_pres`; each gets its own fitted column | the gases included in the RFM atmosphere; their amounts come from the profile. Only H2O is fitted (`H2O_sc`, across `h2o_scaling` layers) and O3 in the distal layer (`O3_sc`) | the whole atmosphere along the line to the sun; each gets its own fitted scaling of the profile |
+| `plume_gases` | the plume: over `plume_thickness`, at the plume temperature | the plume layer | the plume, at the profile's temperature at `plume_height` |
 
 Include **every gas that absorbs noticeably in the window**, not only the
 targets: a missing interferer ends up in the background polynomial or, worse,
 in a target's column. Gases are named as in `plumeIR.constants` (e.g. `H2O`,
 `CO2`, `SO2`, `HCl`, `HF`, `CO`, `N2O`, `CH4`, `O3`, `NH3`).
 
-**A gas in both lists** (layer only, experimental) is fitted twice: an
+**A gas in both lists** (layer and solar, experimental) is fitted twice: an
 ambient part named `{GAS}_atm` (e.g. `CO2_atm`) and a plume part keeping the
 plain name (`CO2`). The two parts can only be told apart through how their
 lines change with temperature, so this works only when the plume is much
-hotter than the air, and is still under test. A plain gas name in targets and
+hotter than the air, and is still under test. In the solar geometry the
+ambient part is therefore held at the profile unless `fit_dual_atm` is True.
+A plain gas name in targets and
 ratios then means the plume part.
 
 ### 5.3 Aerosols: `plume_aero`
@@ -448,7 +545,7 @@ in both roles, it applies to the ambient part.
 | `retrieval_method` | `nlls` (least squares). `oe` (optimal estimation) is for adding prior information the spectrum lacks; it needs priors (`sigma_prior_<param>`) and is slower |
 | `max_opd`, `apod_type` | **leave them out**: they are read from the data files. Set them only for files that do not record them (plumeIR warns and uses 1.8 cm and NB medium then) |
 | `fit_max_opd` | leave False |
-| `fit_fov`, `fov` | fit it (the default), starting at the instrument's nominal field of view in radians (about 0.030 for the Bruker and 0.021 for the MIDAC used in validation). It varies for physical reasons, e.g. with aerosol load; do not fix it to steady a fit |
+| `fit_fov`, `fov` | fit it (the default), starting near the value it will fit, in radians: 0.04 for the MIDACs (they fit 0.045-0.065, above their 0.021 nominal), 0.03 for the Bruker (it fits about 0.065). A start well below the answer can trap the fit, with `fov` running away; a start just below it lets the fit approach from the narrow side. `fov` varies for physical reasons, e.g. with aerosol load; do not fix it to steady a fit. `stage_fov` fits it in two stages (held first, then free): on by default for solar, off elsewhere |
 | `fit_shift`, `shift` | fit the wavenumber shift (default) |
 | `broad_frac`, `broad_width`, `fit_broad_frac`, `fit_broad_width` | an optional broad component of the line shape: a fraction `broad_frac` of the light spread by a Gaussian of `broad_width` cm⁻¹. Leave it off (`broad_frac` 0) unless the instrument needs it: the sign is a fitted `fov` well above nominal and a residual that is the same in every gas, a core deeper and narrower than modelled with saturated cores not reaching zero (seen on an instrument with corroded mirrors). Then fit both once on a set of good spectra, in windows of isolated lines (not the SO2 band, where the width runs to its bound), and hold the median values for the runs |
 | `fit_offset`, `offset` | an additive offset; usually off |
@@ -473,6 +570,7 @@ rh         : 65
 |---|---|
 | `ratios` | pairs `y:x`; both must be targets of active windows (they may be in different windows) |
 | `regression` | `siegel` (robust, default), `theil` (robust), or `odr` (York et al. 2004, weighted by both columns' errors; the slope's error is scaled by the scatter) |
+| `color_by` | colour of the points on the ratio plots: a target by name (`N2O`, `plume_temp`), any window's parameter or fit quality (`FIT3_atm_temp`, `FIT1_R2`), `time`, `sun_fraction` (solar), `tracer` (layer: the path from `*PATH`; solar: XN2O), `plume` (the SO2 column, else that of the first target) or `species` (the y species' own colour). One colour when left out; `--color-by` on the command line overrides it. [USAGE.md](USAGE.md#names-of-quantities) lists every name |
 | `scroll` | how many of the latest spectra are highlighted and regressed during a live run |
 | `rh` | relative humidity at collection [%], to draw the ambient H2O point on H2O ratio panels (layer) |
 | `background_<gas>` | ambient mixing ratio [ppmv] for a gas's ambient point, e.g. `background_CO2 : 425`. CO2 (420), CO (0.1) and CH4 (1.9 ppmv) have built-in values |
@@ -524,12 +622,14 @@ match, so only the first run of a setup is slow.
 
 ## 9. Worked examples
 
-These are the two shipped examples, `examples/layer.ini` and
-`examples/emission.ini`, in full (a test keeps them identical). Each key is
+These are the three shipped examples, `examples/layer.ini`,
+`examples/emission.ini` and `examples/solar.ini`, in full (a test keeps them
+identical). Each key is
 described in [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md). For your own data,
 change at least `data_dir` and the `*GEOMETRY` values (path, temperatures
-and pressures measured at collection; heights and elevation for emission),
-and `fov` to your instrument's nominal field of view.
+and pressures measured at collection; heights and elevation for emission;
+the clock, the site and the plume height for solar),
+and `fov` to a start just below the value your instrument fits (section 6).
 
 ### 9.1 Layer
 
@@ -586,7 +686,7 @@ update_params        : False
 fit_r0               : True
 use_babs_aero        : True
 fit_fov              : True
-fov                  : 0.021
+fov                  : 0.04
 fit_max_opd          : False
 fit_shift            : True
 shift                : 0.0
@@ -747,6 +847,85 @@ polydeg              : 3
 continuum            : H2O
 ```
 
+### 9.3 Solar
+
+MIDAC spectra of the sun through a low plume, tracked by hand: the clock
+of the acquisition computer one hour ahead of UTC (`utc_offset : 1.0`), the
+subarctic summer profile, the plume placed at the middle of its depth. Three
+windows: SO2, HCl, and N2O as an ambient check, which takes its wavenumber
+shift from the SO2 window.
+
+```
+# plumeIR config; every key is described in docs/CONFIG_REFERENCE.md
+
+*DATA
+data_dir             : ../data/2021-08-12/set2/sbm
+filter_files         : False
+filter_ext           : spc
+utc_offset           : 1.0
+
+*MODEL
+nperwn               : 25.0
+model_padding        : 50.0
+
+*GEOMETRY
+type                 : solar
+obs_height           : 0.05
+lat                  : 63.8647
+lon                  : -22.3233
+atm_path             : sas.atm
+plume_height         : 0.6
+plume_thickness      : 0.2
+tracking             : manual
+min_elev             : 10.0
+slant_path           : ray_traced
+solar_strength       : 1.0
+fit_solar_strength   : True
+
+*PREPROCESS
+min_sun_fraction     : 0.2
+
+*RETRIEVAL
+retrieval_method     : nlls
+use_bounds           : True
+fit_fov              : True
+fov                  : 0.04
+stage_fov            : True
+fit_shift            : True
+fit_offset           : False
+
+*PLOT
+ratios               : HCl:SO2
+
+*FIT0
+fit                  : True
+fit_window           : 2465.0, 2540.0
+atm_gases            : H2O, N2O, CH4
+plume_gases          : SO2
+continuum            : H2O
+targets              : SO2
+polydeg              : 3
+
+*FIT1
+fit                  : True
+fit_window           : 2690.0, 2830.0
+atm_gases            : H2O, N2O, CH4
+plume_gases          : HCl
+continuum            : H2O
+targets              : HCl
+polydeg              : 3
+
+*FIT2
+fit                  : True
+fit_window           : 2540.0, 2600.0
+shift_from           : FIT0
+atm_gases            : N2O, H2O, CH4
+plume_gases          : None
+continuum            : H2O
+targets              : N2O
+polydeg              : 3
+```
+
 ---
 
 ## 10. Before the full run
@@ -755,7 +934,7 @@ continuum            : H2O
    computation, and warnings name ignored keys and risky combinations.
 2. **Trial on a few spectra** with `max_spec : 20`. The first run builds the
    references (minutes to tens of minutes); later runs reuse them.
-3. **Look at the fits**: `plumeIR RUN_FOLDER --inspect` steps through every
+3. **Look at the fits**: `plumeIR RESULTS_FOLDER --inspect` steps through every
    spectrum's fit and residual. A residual with structure at known line
    positions means a missing gas or a wrong temperature; broad curvature
    means the polynomial degree is too low.
@@ -775,3 +954,5 @@ continuum            : H2O
 | Columns different from v2 | expected: v3 corrects v2's instrument line shape and other faults. On the layer validation data SO2 agrees within 1%, while HCl, CO and CO2 are 1.5-1.9 times v2's; the CHANGELOG gives each change and its size |
 | v2 config gives a different background | `polydeg` is now the degree: write v2's `3` as `2` (section 5.5) |
 | `fov` runs to a bound | `max_opd` set by hand to a wrong value; leave it out so it is read from the files |
+| Solar: ambient columns follow the time of day, or vertical columns differ between morning and afternoon | the sun's elevation is wrong: `utc_offset` (the clock of the files, not the site's zone) or `lat` / `lon` (section 3.3) |
+| Solar: many spectra skipped, or columns that rise and fall with the signal | the sun only partly in view: see "How much sun is in view" (section 3.3) |

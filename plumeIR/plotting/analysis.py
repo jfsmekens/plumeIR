@@ -2,19 +2,18 @@
 Plots of the composition analysis (``plumeIR.analysis``).
 
 Drawing functions take an ``Axes`` and draw into it; they never create
-figures or call ``pyplot``.  :func:`save_analysis_figures` builds the
-standard set with ``matplotlib.figure.Figure``; a GUI calls the drawing
-functions into its own panels.
+figures or call ``pyplot``.  ``plotting/analysis_figures.py`` builds the
+standard set with them; a GUI calls them into its own panels.
 
 - :func:`draw_moving_ratio`: a moving-window ratio against time, with its
-  ±1σ band, the window width as a bar, and optionally the run's own line.
+  ±1σ band, the window width as a bar, and optionally the series' own line.
 - :func:`draw_window_quality`: the windows' MSWD or plume leverage
   (``x_span_snr``) against time, to stack under the ratio.
-- :func:`draw_run_ratios`: one ratio per run or segment against time, with
-  the spread of its moving-window slopes, for comparing runs and days.
-  Moving-window curves are drawn per run, never overlaid across runs.
+- :func:`draw_series_ratios`: one ratio per series or segment against time, with
+  the spread of its moving-window slopes, for comparing series and days.
+  Moving-window curves are drawn per series, never overlaid across series.
 - :func:`draw_window_scatter`: the points of one window with its line, the
-  rest of the run faint behind: what lies behind one point of the curve.
+  rest of the series faint behind: what lies behind one point of the curve.
 
 **Time axis.** ``time='clock'`` plots the acquisition time as stamped in
 the spectra (the instrument clock; no time zone is applied);
@@ -31,25 +30,20 @@ excess scatter.
 
 from __future__ import annotations
 
-import logging
-from pathlib import Path
+from dataclasses import replace
 from typing import TYPE_CHECKING, Sequence
 
-import matplotlib.dates as mdates
 import numpy as np
 import pandas as pd
-from matplotlib.figure import Figure
 from matplotlib.transforms import blended_transform_factory, offset_copy
 
-from plumeIR._style import (
-    ANNOTATION_SIZE, LINESTYLES, MARKERS, discrete_colors, lighten, style_context,
-)
+from plumeIR._style import ANNOTATION_SIZE, discrete_colors, lighten
 from plumeIR.analysis.data import is_mass_only
-from plumeIR.analysis.ratios import (
-    moving_ratio, pooled_ratio, quoted_error, run_ratios, window_indices, window_spread,
-)
-from plumeIR.constants import PRETTY_NAMES
+from plumeIR.analysis.ratios import quoted_error, window_indices
 from plumeIR.exceptions import PlumeIRError
+from plumeIR.labels import pretty
+from plumeIR.plotting.coloring import PointColors
+from plumeIR.plotting.time_axis import break_segments, format_time_axis, time_values
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -57,22 +51,21 @@ if TYPE_CHECKING:
     from plumeIR.analysis.data import CompositionTable
     from plumeIR.analysis.ratios import MovingRatio
 
-logger = logging.getLogger(__name__)
-
-TIME_MODES: tuple[str, ...] = ("clock", "elapsed")
 #: Legends are dropped beyond this many entries (house style).
 MAX_LEGEND_ENTRIES = 12
 
-#: Run lines are annotated with their MSWD up to this many runs.
-MAX_ANNOTATED_RUNS = 12
+#: Series lines are annotated with their MSWD up to this many series.
+MAX_ANNOTATED_SERIES = 12
 #: Fraction of the band alpha (house style keeps bands light).
 _BAND_ALPHA = 0.35
+
+#: A window whose slope error is above this many times its curve's median does
+#: not set a moving-ratio axis.  5 drops none of the layer validation series'
+#: windows (errors there stay within 2× the median) and 16% of those of a
+#: thin-plume solar series (Stromboli, 2021-03-12), where they reach 1e7×.
+POORLY_CONSTRAINED: float = 5.0
+
 _QUALITY_LABELS = {"mswd": "MSWD", "x_span_snr": "Plume span / x error"}
-
-
-def pretty(species: str) -> str:
-    """Display name of a species (mathtext), or the name itself."""
-    return PRETTY_NAMES.get(species, species)
 
 
 def ratio_label(y: str, x: str, excess: bool = False, mass: bool = False) -> str:
@@ -84,65 +77,6 @@ def ratio_label(y: str, x: str, excess: bool = False, mass: bool = False) -> str
 def width_label(width: float, unit: str) -> str:
     """``'2 min'`` or ``'30 spectra'``."""
     return f"{width:g} min" if unit == "minutes" else f"{width:g} spectra"
-
-
-# =============================================================================
-# Time axis
-# =============================================================================
-
-def time_values(time: pd.DatetimeIndex, mode: str = "clock",
-                t0: pd.Timestamp | None = None) -> tuple[np.ndarray, float | None]:
-    """
-    Plot coordinates of acquisition times.
-
-    Parameters
-    ----------
-    time : pandas.DatetimeIndex
-    mode : {'clock', 'elapsed'}
-    t0 : pandas.Timestamp or None
-        Origin for ``'elapsed'``; the first time when ``None``.
-
-    Returns
-    -------
-    x : numpy.ndarray
-        Matplotlib date numbers (clock), minutes since ``t0`` (elapsed), or
-        the position (no times).
-    per_minute : float or None
-        Units of ``x`` per minute; ``None`` when ``x`` is a position.
-
-    Raises
-    ------
-    PlumeIRError
-        For an unknown mode.
-    """
-    if mode not in TIME_MODES:
-        raise PlumeIRError(f"time must be one of {TIME_MODES}, got {mode!r}")
-    time = pd.DatetimeIndex(time)
-    if len(time) == 0 or time.isna().any():
-        return np.arange(len(time), dtype=float), None
-    if mode == "clock":
-        return mdates.date2num(time.to_numpy()), 1.0 / 1440.0
-    origin = time.min() if t0 is None else pd.Timestamp(t0)
-    return (time - origin).total_seconds().to_numpy(float) / 60.0, 1.0
-
-
-def format_time_axis(ax: "Axes", mode: str, per_minute: float | None) -> None:
-    """Locator, formatter and label for an axis drawn by :func:`time_values`."""
-    if per_minute is None:
-        ax.set_xlabel("Spectrum number")
-    elif mode == "clock":
-        locator = mdates.AutoDateLocator()
-        ax.xaxis.set_major_locator(locator)
-        ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
-        ax.set_xlabel("Time (instrument clock)")
-    else:
-        ax.set_xlabel("Elapsed time [min]")
-
-
-def _break_segments(x: np.ndarray, segment: np.ndarray, *ys: np.ndarray) -> list[np.ndarray]:
-    """``x`` and ``ys`` with a NaN inserted at every change of segment."""
-    cut = np.flatnonzero(np.diff(segment) != 0) + 1
-    return [np.insert(np.asarray(a, float), cut, np.nan) for a in (x, *ys)]
 
 
 # =============================================================================
@@ -182,8 +116,8 @@ def draw_moving_ratio(
     band : bool
         Draw the ±1σ band of the slope.
     reference, reference_err : float or None
-        A ratio to draw as a horizontal line (typically the run's own, from
-        :func:`~plumeIR.analysis.ratios.run_ratios`), in a lighter colour,
+        A ratio to draw as a horizontal line (typically the series' own, from
+        :func:`~plumeIR.analysis.ratios.series_ratios`), in a lighter colour,
         with its error in the legend.
     width_bar : bool
         Draw the window width as a bar at the top left (time axes only).
@@ -194,7 +128,7 @@ def draw_moving_ratio(
     t = mr.table
     x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
     slope, err = t["slope"].to_numpy(float), t["slope_err"].to_numpy(float)
-    xb, sb, eb = _break_segments(x, t["segment"].to_numpy(), slope, err)
+    xb, sb, eb = break_segments(x, t["segment"].to_numpy(), slope, err)
     if label is None:
         label = f"{width_label(mr.width, mr.unit)} {mr.placement}"
     if band:
@@ -202,7 +136,7 @@ def draw_moving_ratio(
                         alpha=_BAND_ALPHA, lw=0, zorder=1)
     ax.plot(xb, sb, color=color, ls=linestyle, lw=0.9, label=label, zorder=2)
     if reference is not None and np.isfinite(reference):
-        txt = f"run {reference:.4g}" + (
+        txt = f"series {reference:.4g}" + (
             f" ± {reference_err:.2g}" if reference_err is not None and np.isfinite(reference_err)
             else "")
         ax.axhline(reference, color=lighten(color, 0.35), ls=":", lw=1.2, label=txt, zorder=1)
@@ -218,6 +152,126 @@ def draw_moving_ratio(
                 va="center", ha="left", fontsize=ANNOTATION_SIZE, color=color)
     ax.set_ylabel(ratio_label(mr.y, mr.x, mr.excess, mr.mass))
     format_time_axis(ax, time, per_minute)
+
+
+def _constrained(slope: np.ndarray, err: np.ndarray) -> np.ndarray:
+    """Slopes whose error is at most :data:`POORLY_CONSTRAINED` times the median."""
+    finite = np.isfinite(slope) & np.isfinite(err)
+    if not finite.any():
+        return finite
+    return finite & (err <= POORLY_CONSTRAINED * np.median(err[finite]))
+
+
+def well_constrained(mr: "MovingRatio") -> "MovingRatio":
+    """``mr`` without the slopes of its poorly constrained windows (NaN)."""
+    t = mr.table.copy()
+    keep = _constrained(t["slope"].to_numpy(float), t["slope_err"].to_numpy(float))
+    t.loc[~keep, "slope"] = np.nan
+    return replace(mr, table=t)
+
+
+def limit_to_constrained(ax: "Axes", mrs: Sequence["MovingRatio"],
+                         include: Sequence[float] = ()) -> int:
+    """
+    Set a moving-ratio axis from its well-constrained windows.
+
+    A window with too little plume to define a line can have a slope and an
+    error orders of magnitude beyond the rest, which flattens the figure.
+    Windows whose slope error exceeds :data:`POORLY_CONSTRAINED` times the
+    median of their curve do not set the range; they are still drawn, and those
+    leaving the axis are counted on it.  Without such windows the limits are
+    left to matplotlib.
+
+    Parameters
+    ----------
+    ax : Axes
+        With the curves already drawn (:func:`draw_moving_ratio`).
+    mrs : sequence of MovingRatio
+        The curves on it.
+    include : sequence of float
+        Values to keep in range (reference lines).
+
+    Returns
+    -------
+    int
+        Windows whose slope is outside the limits set.
+    """
+    lows, highs, slopes = [], [], []
+    poor = False
+    for mr in mrs:
+        s, e = (mr.table[c].to_numpy(float) for c in ("slope", "slope_err"))
+        finite = np.isfinite(s) & np.isfinite(e)
+        if not finite.any():
+            continue
+        keep = _constrained(s, e)
+        poor |= bool((finite & ~keep).any())
+        lows.append((s - e)[keep].min())
+        highs.append((s + e)[keep].max())
+        slopes.append(s[np.isfinite(s)])
+    if not poor:
+        return 0
+    extra = [v for v in include if np.isfinite(v)]
+    lo, hi = min(lows + extra), max(highs + extra)
+    pad = 0.05 * (hi - lo)
+    lo, hi = lo - pad, hi + pad
+    ax.set_ylim(lo, hi)
+    s = np.concatenate(slopes)
+    n_out = int(((s < lo) | (s > hi)).sum())
+    if n_out:
+        ax.text(0.995, 0.03, f"{n_out} poorly constrained window{'s' * (n_out > 1)} off the axis",
+                transform=ax.transAxes, ha="right", va="bottom", fontsize=ANNOTATION_SIZE,
+                color="0.35", zorder=4,
+                bbox=dict(facecolor="w", edgecolor="none", alpha=0.8, pad=1))
+    return n_out
+
+
+def limit_series_axis(ax: "Axes", table: pd.DataFrame, spread: pd.DataFrame,
+                      trusted: pd.DataFrame, pooled: pd.DataFrame) -> int:
+    """
+    Set the axis of :func:`draw_series_ratios` from well-constrained values.
+
+    The spread of a series' window slopes can be set by windows with hardly any
+    plume.  The range here comes from the lines, the pooled ratios and the spread
+    of the well-constrained windows; a bar running beyond it is cut and counted.
+
+    Parameters
+    ----------
+    ax : Axes
+        Already drawn.
+    table, spread, pooled : pandas.DataFrame
+        As drawn.
+    trusted : pandas.DataFrame
+        The spread of :func:`well_constrained` windows.
+
+    Returns
+    -------
+    int
+        Series with a value beyond the limits; 0 leaves the axis alone.
+    """
+    parts = [trusted["lower"].to_numpy(float), trusted["upper"].to_numpy(float)]
+    drawn = [spread["lower"].to_numpy(float), spread["upper"].to_numpy(float)]
+    for t in (table, pooled):
+        s, e = t["slope"].to_numpy(float), np.nan_to_num(quoted_error(t))
+        keep = _constrained(s, e)
+        parts += [np.where(keep, s - e, np.nan), np.where(keep, s + e, np.nan)]
+        drawn.append(s)
+    values = np.concatenate(parts)
+    values = values[np.isfinite(values)]
+    if not values.size:
+        return 0
+    lo, hi = values.min(), values.max()
+    n_out = int(sum(((d < lo) | (d > hi)).astype(int) for d in drawn).astype(bool).sum())
+    if not n_out or hi <= lo:
+        return 0
+    pad = 0.08 * (hi - lo)
+    ax.set_ylim(lo - pad, hi + pad)
+    n_out = int(sum(((d < lo - pad) | (d > hi + pad)).astype(int)
+                    for d in drawn).astype(bool).sum())
+    if n_out:
+        ax.text(0.995, 0.03, f"{n_out} cut by the axis: poorly constrained windows",
+                transform=ax.transAxes, ha="right", va="bottom", fontsize=ANNOTATION_SIZE,
+                color="0.35", bbox=dict(facecolor="w", edgecolor="none", alpha=0.8, pad=1))
+    return n_out
 
 
 def draw_window_quality(
@@ -256,7 +310,7 @@ def draw_window_quality(
     color = discrete_colors(1)[0] if color is None else color
     t = mr.table
     x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
-    xb, vb = _break_segments(x, t["segment"].to_numpy(), t[which].to_numpy(float))
+    xb, vb = break_segments(x, t["segment"].to_numpy(), t[which].to_numpy(float))
     ax.plot(xb, vb, color=color, ls=linestyle, lw=0.9, label=label)
     if which == "mswd":
         ax.set_yscale("log")
@@ -267,7 +321,7 @@ def draw_window_quality(
     format_time_axis(ax, time, per_minute)
 
 
-def draw_run_ratios(
+def draw_series_ratios(
     ax: "Axes",
     table: pd.DataFrame,
     *,
@@ -284,17 +338,17 @@ def draw_run_ratios(
     pooled_label: str | None = None,
 ) -> None:
     """
-    One ratio per run (or segment) against time.
+    One ratio per series (or segment) against time.
 
-    Each run is a point at the middle of its span, with a horizontal bar
+    Each series is a point at the middle of its span, with a horizontal bar
     over the span and a vertical ±1σ bar.  With ``annotate_mswd`` and at
-    most :data:`MAX_ANNOTATED_RUNS` runs, each point carries its MSWD.
-    With ``spread``, a wide light bar behind each point spans the run's
+    most :data:`MAX_ANNOTATED_SERIES` series, each point carries its MSWD.
+    With ``spread``, a wide light bar behind each point spans the series'
     moving-window slopes (lower to upper quantile) and a tick marks their
-    median: how much the composition moved within the run, which the run's
+    median: how much the composition moved within the series, which the series'
     single line and its error do not show (decided with the developer,
-    2026-11-16, in place of overlaying the runs' moving-window curves).
-    With ``pooled``, an open diamond beside each point gives the run's
+    2026-11-16, in place of overlaying the series' moving-window curves).
+    With ``pooled``, an open diamond beside each point gives the series'
     pooled (within-window) ratio ±1σ, the estimator robust to a background
     that drifts with the plume level.
 
@@ -302,7 +356,7 @@ def draw_run_ratios(
     ----------
     ax : Axes
     table : pandas.DataFrame
-        From :func:`~plumeIR.analysis.ratios.run_ratios` (``start``,
+        From :func:`~plumeIR.analysis.ratios.series_ratios` (``start``,
         ``stop``, ``slope``, ``slope_err``, ``mswd``; ``slope_err_jk``,
         when present and finite, is the error drawn: ``quoted_error``).
     time : {'clock', 'elapsed'}
@@ -312,8 +366,8 @@ def draw_run_ratios(
         Style of the points.
     annotate_mswd : bool
     by_order : bool
-        One position per run, labelled with its index (``table``'s), instead
-        of a time axis: for runs that overlap in time (the same spectra under
+        One position per series, labelled with its index (``table``'s), instead
+        of a time axis: for series that overlap in time (the same spectra under
         two configs), which a time axis would draw on top of each other.
     spread : pandas.DataFrame or None
         From :func:`~plumeIR.analysis.ratios.window_spread`, with the same
@@ -338,13 +392,13 @@ def draw_run_ratios(
         t0 = start.min()
     xs, per_minute = time_values(start, time, t0)
     xe, _ = time_values(stop, time, t0)
-    if per_minute is None or by_order:      # one run per position
+    if per_minute is None or by_order:      # one series per position
         xs = xe = np.arange(len(table), dtype=float)
     xc = 0.5 * (xs + xe)
     slope = table["slope"].to_numpy(float)
     if spread is not None:
         if not spread.index.equals(table.index):
-            raise PlumeIRError("spread is not indexed like the run table: compute both "
+            raise PlumeIRError("spread is not indexed like the series table: compute both "
                                "with the same 'by' from the same table")
         ax.vlines(xc, spread["lower"].to_numpy(float), spread["upper"].to_numpy(float),
                   color=lighten(color, 0.6), lw=7, zorder=1, label=spread_label)
@@ -355,14 +409,14 @@ def draw_run_ratios(
                 ecolor=lighten(color, 0.3), elinewidth=0.9, label=label, zorder=3)
     if pooled is not None:
         if not pooled.index.equals(table.index):
-            raise PlumeIRError("pooled is not indexed like the run table: compute both "
+            raise PlumeIRError("pooled is not indexed like the series table: compute both "
                                "with the same 'by' from the same table")
         ax.errorbar(xc, pooled["slope"].to_numpy(float),
                     yerr=quoted_error(pooled), fmt="D", ms=4, mfc="white",
                     mec=color, color=color, ecolor=lighten(color, 0.3), elinewidth=0.9,
                     zorder=3, label=pooled_label,
                     transform=offset_copy(ax.transData, fig=ax.figure, x=7, units="points"))
-    if annotate_mswd and len(table) <= MAX_ANNOTATED_RUNS:
+    if annotate_mswd and len(table) <= MAX_ANNOTATED_SERIES:
         for xi, yi, m in zip(xc, slope, table["mswd"].to_numpy(float)):
             if np.isfinite(yi) and np.isfinite(m):
                 ax.annotate(f"MSWD {m:.2g}", (xi, yi), xytext=(4, 4),
@@ -372,7 +426,7 @@ def draw_run_ratios(
         ax.set_xticks(xc, [str(k) for k in table.index], rotation=20, ha="right",
                       fontsize=ANNOTATION_SIZE + 1)
         ax.set_xlim(-0.5, len(table) - 0.5)
-        ax.set_xlabel("Run")
+        ax.set_xlabel("Series")
     else:
         format_time_axis(ax, time, per_minute)
 
@@ -385,6 +439,7 @@ def draw_window_scatter(
     *,
     color=None,
     context: bool = True,
+    colors: PointColors | None = None,
 ) -> None:
     """
     The points of one window with its line, as fitted by ``mr``.
@@ -405,6 +460,9 @@ def draw_window_scatter(
         Colour of the window's points and line.
     context : bool
         Draw every other valid point of the table faintly behind.
+    colors : PointColors or None
+        Colour every point by a quantity instead (one value per spectrum of
+        ``comp``); the window's points are then ringed.
 
     Raises
     ------
@@ -424,10 +482,14 @@ def draw_window_scatter(
         rest[w] = False
         ax.plot(xv[rest], yv[rest], ".", ms=3, color=lighten("0.4", 0.55), zorder=1,
                 label="rest of the table")
+        if colors is not None:
+            ax.scatter(xv[rest], yv[rest], s=8, c=colors.rgba[rest], lw=0, zorder=1.5)
     wv = w[ok[w]]
     ax.errorbar(xv[wv], yv[wv], xerr=sx[wv], yerr=sy[wv], fmt="o", ms=3, color=color,
                 ecolor=lighten(color, 0.4), elinewidth=0.7, zorder=2,
                 label=f"window ({wv.size} spectra)")
+    if colors is not None:
+        ax.scatter(xv[wv], yv[wv], s=22, c=colors.rgba[wv], edgecolors="k", lw=0.5, zorder=2.5)
     row = mr.table.iloc[at]
     if np.isfinite(row["slope"]) and wv.size:
         xl = np.array([np.nanmin(xv[wv]), np.nanmax(xv[wv])])
@@ -439,184 +501,3 @@ def draw_window_scatter(
     unit = "g m$^{-2}$" if mr.mass else "molec cm$^{-2}$"
     ax.set_xlabel(f"{pretty(mr.x)}{suffix} [{unit}]")
     ax.set_ylabel(f"{pretty(mr.y)}{suffix} [{unit}]")
-
-
-# =============================================================================
-# The figure set
-# =============================================================================
-
-def _stamp(comp: "CompositionTable", at: int) -> str:
-    """The time of spectrum ``at`` to the second, or its id."""
-    t = comp.time[at]
-    return comp.spectrum_id[at] if pd.isna(t) else t.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def default_pairs(comp: "CompositionTable", reference: str | None = None) -> list[tuple[str, str]]:
-    """
-    ``(y, x)`` pairs: every gas and aerosol against the reference gas.
-
-    The reference defaults to SO2 when present, else the first gas.
-    """
-    gases = comp.gases
-    if reference is None:
-        reference = "SO2" if "SO2" in gases else (gases[0] if gases else None)
-    if reference not in gases:
-        raise PlumeIRError(f"reference {reference!r} is not a gas of the table (gases: {gases})")
-    return [(g, reference) for g in comp.species if g != reference]
-
-
-def _run_slug(k: int, n: int) -> str:
-    """File-name suffix of the k-th of n runs (none for a single run)."""
-    return "" if n == 1 else f"_run{k + 1:02d}"
-
-
-def save_analysis_figures(
-    comp: "CompositionTable",
-    out_dir: Path,
-    *,
-    pairs: Sequence[tuple[str, str]] | None = None,
-    reference: str | None = None,
-    widths: Sequence[float] = (1.0, 5.0),
-    unit: str = "minutes",
-    placement: str = "centred",
-    excess: bool = False,
-    time: str = "clock",
-    quantiles: tuple[float, float] = (0.05, 0.95),
-    pooled_width: float | None = None,
-) -> list[Path]:
-    """
-    Write the composition-analysis figures.
-
-    Moving-window curves are drawn **per run**, each on its own time axis;
-    runs are compared through ``analysis_runs.png`` (each run's line with
-    the spread of its window slopes), never by overlaying curves, which
-    leaves short runs a sliver of a long axis (decided with the developer,
-    2026-11-16).
-
-    Parameters
-    ----------
-    comp : CompositionTable
-    out_dir : Path
-        Created if missing.
-    pairs : sequence of (y, x) or None
-        Ratios to draw; every gas against ``reference`` when ``None``.
-    reference : str or None
-        See :func:`default_pairs`.
-    widths : sequence of float
-        Window widths, one curve each; the first also sets the spread in
-        ``analysis_runs.png`` and the window scatter.
-    unit, placement, excess
-        As for :func:`~plumeIR.analysis.ratios.moving_ratio`.
-    time : {'clock', 'elapsed'}
-        Time axis of the per-run figures (elapsed from each run's start).
-    quantiles : (float, float)
-        Of the window slopes, for the spread.
-    pooled_width : float or None
-        Window of :func:`~plumeIR.analysis.ratios.pooled_ratio`, in
-        ``unit``; the first width when ``None``.  Drawn as a dash-dot line in
-        the per-run figures and as open diamonds in ``analysis_runs.png``.
-
-    Returns
-    -------
-    list of Path
-        Per pair and run ``analysis_ratio_<y>_<x>[_runNN].png`` (ratio, MSWD
-        and plume span against time; the suffix numbers runs in time order
-        when there are several) and per pair
-        ``analysis_window_<y>_<x>.png`` (the first width's window around the
-        spectrum with the most ``x``); with two or more runs (else segments)
-        ``analysis_runs.png``.
-    """
-    if not widths:
-        raise PlumeIRError("widths must hold at least one window width")
-    pooled_width = widths[0] if pooled_width is None else pooled_width
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pairs = default_pairs(comp, reference) if pairs is None else list(pairs)
-    written: list[Path] = []
-    colors = discrete_colors(len(widths))
-    runs = list(pd.unique(comp.run))
-    by = "run" if len(runs) >= 2 else ("segment" if len(np.unique(comp.segment)) >= 2 else None)
-    first_mr: dict[tuple[str, str], "MovingRatio"] = {}
-
-    def save(fig: Figure, name: str) -> None:
-        written.append(out_dir / name)
-        fig.savefig(written[-1])
-
-    with style_context():
-        for y, x in pairs:
-            per_run = run_ratios(comp, y, x, excess=excess)
-            pool = pooled_ratio(comp, y, x, pooled_width, unit=unit, excess=excess)
-            mrs = [moving_ratio(comp, y, x, w, unit=unit, placement=placement, excess=excess)
-                   for w in widths]
-            first_mr[(y, x)] = mrs[0]
-            for k, name in enumerate(runs):
-                mask = comp.run == name
-                t0 = None if comp.time[mask].isna().any() else comp.time[mask].min()
-                ref = per_run.loc[name]
-                fig = Figure(figsize=(10.0, 6.4), layout="constrained")
-                axes = fig.subplots(3, 1, sharex=True, height_ratios=[2, 1, 1])
-                for i, mr in enumerate(mrs):
-                    sub = mr.select(mask)
-                    style = dict(time=time, t0=t0, color=colors[i],
-                                 linestyle=LINESTYLES[i % len(LINESTYLES)])
-                    draw_moving_ratio(axes[0], sub, bar_row=i, **style)
-                    draw_window_quality(axes[1], sub, "mswd", **style)
-                    draw_window_quality(axes[2], sub, "x_span_snr", **style)
-                if np.isfinite(ref.slope):
-                    axes[0].axhline(ref.slope, color="0.35", ls=":", lw=1.2, zorder=1,
-                                    label=f"run {ref.slope:.4g} ± "
-                                          f"{quoted_error(per_run.loc[[name]])[0]:.2g}")
-                pr = pool.loc[name]
-                if np.isfinite(pr.slope):
-                    axes[0].axhline(pr.slope, color="0.35", ls="-.", lw=1.0, zorder=1,
-                                    label=f"pooled ({width_label(pooled_width, unit)}) "
-                                          f"{pr.slope:.4g} ± "
-                                          f"{quoted_error(pool.loc[[name]])[0]:.2g}")
-                for ax in axes[:-1]:
-                    ax.set_xlabel("")
-                n_entries = len(axes[0].get_legend_handles_labels()[0])
-                if 2 <= n_entries <= MAX_LEGEND_ENTRIES:
-                    axes[0].legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), frameon=False,
-                                   ncol=min(n_entries, 4), fontsize=ANNOTATION_SIZE + 1)
-                which = f" — {name}" if len(runs) > 1 else ""
-                fig.suptitle(f"Moving-window ratio {pretty(y)}/{pretty(x)}{which} ({placement}; "
-                             f"band ±1σ, scaled by √MSWD above 1)")
-                save(fig, f"analysis_ratio_{y}_{x}{_run_slug(k, len(runs))}.png")
-
-            xv, _ = comp.column(x, excess)
-            if np.isfinite(xv).any():
-                at = int(np.nanargmax(xv))
-                fig = Figure(figsize=(6.4, 4.4), layout="constrained")
-                ax = fig.add_subplot()
-                draw_window_scatter(ax, comp, mrs[0], at, color=colors[0])
-                ax.legend(loc="lower right", fontsize=ANNOTATION_SIZE)
-                ax.set_title(f"{width_label(mrs[0].width, unit)} {placement} window at "
-                             f"{_stamp(comp, at)}", fontsize=9, loc="left")
-                save(fig, f"analysis_window_{y}_{x}.png")
-
-        if by is not None and pairs:
-            fig = Figure(figsize=(6.4, 2.7 * len(pairs)), layout="constrained")
-            axes = np.atleast_1d(fig.subplots(len(pairs), 1, sharex=True, squeeze=False)[:, 0])
-            pc = discrete_colors(len(pairs))
-            lo, hi = quantiles
-            for i, (ax, (y, x)) in enumerate(zip(axes, pairs)):
-                mr = first_mr[(y, x)]
-                draw_run_ratios(ax, run_ratios(comp, y, x, by=by, excess=excess), time=time,
-                                color=pc[i], marker=MARKERS[i % len(MARKERS)],
-                                label=f"{by} line ±1σ",
-                                spread=window_spread(mr, by=by, quantiles=quantiles),
-                                spread_label=(f"{width_label(mr.width, mr.unit)} windows: "
-                                              f"median, {lo:.0%}-{hi:.0%}"),
-                                pooled=pooled_ratio(comp, y, x, pooled_width, unit=unit, by=by,
-                                                    excess=excess),
-                                pooled_label=f"pooled ({width_label(pooled_width, unit)}) ±1σ")
-                ax.set_ylabel(ratio_label(y, x, excess,
-                                          is_mass_only(y) or is_mass_only(x)))
-                if ax is not axes[-1]:
-                    ax.set_xlabel("")
-            axes[0].legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), frameon=False,
-                           ncol=3, fontsize=ANNOTATION_SIZE + 1)
-            fig.suptitle(f"Ratio per {by}")
-            save(fig, "analysis_runs.png")
-    logger.info("analysis figures: %d written to %s", len(written), out_dir)
-    return written

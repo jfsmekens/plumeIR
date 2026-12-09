@@ -56,7 +56,7 @@ Ref: plumeIR v2 ``analysis.py::makeCalibration`` (lines 1320-1414) and
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -378,18 +378,8 @@ def calibrate_spectrum(
             y = np.where(y > 0, bbt(spectrum.wn, y), np.nan)
         spec_type = SpectrumType.BBT
 
-    return Spectrum(
-        x=spectrum.x.copy(),
-        y=y,
-        x_unit=spectrum.x_unit,
-        timestamp=spectrum.timestamp,
-        filename=spectrum.filename,
-        spec_type=spec_type,
-        metadata=spectrum.metadata,
-        is_blackbody=spectrum.is_blackbody,
-        bb_temp=spectrum.bb_temp,
-        ils=spectrum.ils,          # instrument metadata survives preprocessing
-    )
+    # every other field (time, instrument metadata) survives preprocessing
+    return replace(spectrum, x=spectrum.x.copy(), y=y, spec_type=spec_type)
 
 
 def preprocess_emission(
@@ -399,7 +389,7 @@ def preprocess_emission(
     preprocess=None,
 ) -> list[Spectrum]:
     """
-    Apply emission-geometry preprocessing to a run's spectra.
+    Apply emission-geometry preprocessing to the spectra of a series.
 
     Radiometric calibration against the blackbody references, and the optional
     brightness-temperature transform.  ``subtract_self`` is ignored: the
@@ -435,8 +425,7 @@ def preprocess_emission(
             "The forward model would fit 'L_model - L_clear' while the "
             "measurement is absolute radiance, which is silently wrong rather "
             "than merely unimplemented. Set GEOMETRY.fit_difference: False to "
-            "fit calibrated radiance directly. An experimental implementation "
-            "is parked on branch 'park/difference-mode'."
+            "fit calibrated radiance directly."
         )
 
     if preprocess is not None and preprocess.subtract_self:

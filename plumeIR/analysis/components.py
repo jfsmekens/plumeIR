@@ -7,11 +7,11 @@ rank-k model (:func:`plumeIR.analysis.mlpca.fit_components`), each
 spectrum's vector being offsets plus ``Σ_k t_ik · v_k``: ``v_k`` a source's
 composition, ``t_ik`` how much of it spectrum ``i`` holds.  Offsets per
 window (``intercept='window'``, a background that drifts slowly, as on the
-validation run — §5, "Window slopes against the run line"), per run or
+validation series — §5, "Window slopes against the run line"), per series or
 segment (``'group'``), or none (``'none'``, background-removed columns).
 Errors are weighted with their correlation between species fitted in one
 spectral window (``CompositionTable.error_correlation``; on the emission
-run H2SO4_aq and ASH at a median −0.71).
+series H2SO4_aq and ASH at a median −0.71).
 
 Rank 1 gives the composition of the single source; its ratios can be quoted
 against any gas, and no gas's errors are privileged.  For rank ≥ 2 the
@@ -44,7 +44,7 @@ from plumeIR.analysis.ratios import (
     MIN_POINTS, PLACEMENTS, _check_window, _window_bounds, window_labels,
 )
 from plumeIR.constants import POSSIBLE_AEROSOLS
-from plumeIR.exceptions import PlumeIRError
+from plumeIR.exceptions import InsufficientDataError, PlumeIRError
 
 logger = logging.getLogger(__name__)
 
@@ -133,18 +133,30 @@ def _groups(comp: CompositionTable, intercept: str, width: float, unit: str,
     if intercept == "window":
         return window_labels(comp, width, unit=unit)
     if intercept == "group":
-        key = comp.run if by == "run" else comp.segment
+        key = comp.series if by == "series" else comp.segment
         return pd.factorize(key)[0]
     return None
 
 
 def _thin_windows(groups: np.ndarray | None, X: np.ndarray, min_points: int) -> np.ndarray:
-    """Rows whose window holds at least ``min_points`` spectra with every gas valid."""
+    """
+    Rows whose window holds at least ``min_points`` spectra with every gas valid.
+
+    Raises
+    ------
+    InsufficientDataError
+        When no row is left: no window holds ``min_points`` such spectra.
+    """
     ok = np.isfinite(X).all(axis=1)
-    if groups is None:
-        return ok
-    labels, counts = np.unique(groups[ok], return_counts=True)
-    return ok & np.isin(groups, labels[counts >= min_points])
+    keep = ok
+    if groups is not None:
+        labels, counts = np.unique(groups[ok], return_counts=True)
+        keep = ok & np.isin(groups, labels[counts >= min_points])
+    if not keep.any():
+        raise InsufficientDataError(
+            f"{int(ok.sum())} of {X.shape[0]} spectra have every gas valid, and no "
+            f"window holds the {min_points} a composition fit needs")
+    return keep
 
 
 @dataclass(frozen=True)
@@ -179,7 +191,7 @@ def composition(
     intercept: str = "window",
     width: float = 2.0,
     unit: str = "minutes",
-    by: str = "run",
+    by: str = "series",
     excess: bool = False,
     min_points: int = MIN_POINTS,
     jackknife: bool = True,
@@ -197,11 +209,11 @@ def composition(
     intercept : {'window', 'group', 'none'}
         Offsets per window of ``width`` (a background that drifts slowly;
         the multi-gas form of :func:`~plumeIR.analysis.ratios.pooled_ratio`),
-        per run or segment (``by``; the form of a single York line), or
+        per series or segment (``by``; the form of a single York line), or
         none (``excess`` columns, a line through the background).
     width, unit
         Windows for ``intercept='window'``.
-    by : {'run', 'segment'}
+    by : {'series', 'segment'}
         Groups for ``intercept='group'``.
     excess : bool
         Background-removed columns; with ``intercept='none'`` it should be
@@ -221,8 +233,8 @@ def composition(
         For fewer than two gases, an unknown reference, or a failed fit.
     """
     gases, reference = _check_species(comp, gases, reference)
-    if by not in ("run", "segment"):
-        raise PlumeIRError(f"by must be 'run' or 'segment', got {by!r}")
+    if by not in ("series", "segment"):
+        raise PlumeIRError(f"by must be 'series' or 'segment', got {by!r}")
     X, E = _matrix(comp, gases, excess)
     C = _corr_matrix(comp, gases, excess)
     groups = _groups(comp, intercept, width, unit, by)
@@ -270,7 +282,7 @@ def rank_table(
     intercept: str = "window",
     width: float = 2.0,
     unit: str = "minutes",
-    by: str = "run",
+    by: str = "series",
     excess: bool = False,
     min_points: int = MIN_POINTS,
 ) -> pd.DataFrame:
@@ -333,7 +345,7 @@ class MovingComposition:
     excess : bool
     table : pandas.DataFrame
         One row per spectrum of the composition table (same order):
-        ``time``, ``run``, ``segment``, ``n`` (spectra in the window with
+        ``time``, ``series``, ``segment``, ``n`` (spectra in the window with
         every gas valid), ``reduced_chi2``, and per gas ``<gas>`` (ratio to
         the reference), ``<gas>_err`` (block jackknife inside the window;
         NaN when not computed), ``<gas>_frac`` (molar fraction of the gases
@@ -462,7 +474,7 @@ def moving_composition(
         Gas the ratios are quoted against; SO2 when present, else the first.
     unit : {'minutes', 'spectra'}
     placement : {'centred', 'trailing'}
-        Centred for finished runs, trailing for live processing.
+        Centred for a finished series, trailing for live processing.
     excess : bool
         Background-removed columns (changes only the offsets).
     min_points : int
@@ -540,7 +552,7 @@ def moving_composition(
                     err[i], frac_err[i], mfrac_err[i] = (
                         _jackknife_err(r_rep), _jackknife_err(f_rep), _jackknife_err(m_rep))
                     replicates[i], mass_replicates[i] = f_rep, m_rep
-    table = pd.DataFrame({"time": comp.time, "run": comp.run, "segment": comp.segment,
+    table = pd.DataFrame({"time": comp.time, "series": comp.series, "segment": comp.segment,
                           "n": n_used, "reduced_chi2": chi2})
     for j, gas in enumerate(gases):
         table[gas] = ratio[:, j]

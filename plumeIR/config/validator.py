@@ -22,8 +22,7 @@ from pathlib import Path
 
 from plumeIR.config.keys import (
     ALL, DEFAULTS_FIELDS, GEOMETRIES, KEYS, PATH_SECTION, PATH_TRACERS, Key, lookup,
-    match_pattern, section_keys,
-    species_kind, split_species_field,
+    match_pattern, section_keys, species_kind, split_species_field,
 )
 from plumeIR.config.objects import DUAL_ATM_SUFFIX
 from plumeIR.constants import POSSIBLE_AEROSOLS, POSSIBLE_GASES
@@ -122,6 +121,29 @@ def _check_value(errors: list[str], where: str, key: Key, val: object,
             _e(errors, f"{where}: expected one of {list(key.choices)}, got {val!r}")
 
 
+#: The air at the instrument (temperature, pressure) has one key per
+#: geometry family: the layer path's ``atm_*`` and the emission/solar
+#: observer's ``obs_*``.  A value entered under the other family's name is
+#: an error, never ignored; one key per quantity in every geometry is planned.
+_AIR_AT_INSTRUMENT = {
+    ("layer", "obs_temp"): "atm_temp", ("layer", "obs_pres"): "atm_pres",
+    ("emission", "atm_temp"): "obs_temp", ("emission", "atm_pres"): "obs_pres",
+    ("solar", "atm_temp"): "obs_temp", ("solar", "atm_pres"): "obs_pres",
+}
+
+
+def _air_at_instrument_error(where: str, gtype: str, name: str) -> str:
+    """The message for an air-at-the-instrument value under the wrong name."""
+    other = _AIR_AT_INSTRUMENT[(gtype, name)]
+    if gtype == "layer":
+        return (f"{where}: the layer geometry takes the air at the instrument "
+                f"as {other} (the ambient path at observer height); use "
+                f"{other} instead of {name}")
+    return (f"{where}: the {gtype} geometry takes the air at the instrument as "
+            f"{other} (acting on the profile with sounding : surface); "
+            f"{name} is the layer geometry's name; use {other} instead")
+
+
 def _within(key: Key, val: float) -> bool:
     """Whether a number lies within the key's limits."""
     if key.low is not None and (val <= key.low if key.low_open else val < key.low):
@@ -177,7 +199,10 @@ def _check_section(errors: list[str], raw: dict, section: str, label: str,
             logger.warning("%s: unknown key, ignored", where)
             continue
         if gtype is not None and not key.used_in(gtype):
-            if val is not None:
+            if val is not None and section == "GEOMETRY" \
+                    and (gtype, name.lower()) in _AIR_AT_INSTRUMENT:
+                _e(errors, _air_at_instrument_error(where, gtype, name.lower()))
+            elif val is not None:
                 logger.warning("%s: not used by the %s geometry, ignored",
                                where, gtype)
             continue
@@ -190,7 +215,8 @@ def _check_section(errors: list[str], raw: dict, section: str, label: str,
                 _e(errors, f"{where}: unknown {pattern.name_kind} '{part}'")
                 continue
         _check_value(errors, where, key, val, part)
-        if key.must_exist and isinstance(val, (str, Path)) and not Path(val).exists():
+        if (key.must_exist and isinstance(val, (str, Path)) and not key.is_keyword(val)
+                and not Path(val).exists()):
             _e(errors, f"{where}: {key.must_exist} not found: {val}")
     if not check_required:
         return
@@ -396,6 +422,37 @@ def _check_temp_from(errors: list[str], fits: list[dict], gtype: str,
                f"receives it")
 
 
+def _check_shift_from(errors: list[str], fits: list[dict]) -> None:
+    """
+    Check every window's ``shift_from``: an active window earlier in the file,
+    so its fit for the same spectrum exists when this window starts.  Any
+    geometry.  A chain is allowed (the source may itself start from another
+    window): the value passed is always a fitted one.
+
+    Parameters
+    ----------
+    errors : list[str]
+        Accumulated error messages (appended to).
+    fits : list[dict]
+        The raw ``*FIT`` sections, in file order.
+    """
+    order = {f.get("_label"): i for i, f in enumerate(fits)}
+    by_label = {f.get("_label"): f for f in fits}
+    for i, fit in enumerate(fits):
+        src = fit.get("shift_from")
+        if src is None or fit.get("fit") is not True:
+            continue
+        label = fit.get("_label", "FIT?")
+        if not isinstance(src, str) or src not in by_label:
+            _e(errors, f"{label}.shift_from: {src!r} is not a window label; "
+               f"windows are {sorted(k for k in by_label if k)}")
+        elif by_label[src].get("fit") is not True:
+            _e(errors, f"{label}.shift_from: window {src} is not active")
+        elif order[src] >= i:
+            _e(errors, f"{label}.shift_from: window {src} must come before "
+               f"{label} in the config, so it is fitted first")
+
+
 def _check_path_tracer(errors: list[str], fits: list[dict], geom: dict,
                        gtype: str) -> None:
     """
@@ -479,6 +536,42 @@ def _check_path_tracer(errors: list[str], fits: list[dict], geom: dict,
            f"e.g. N2O when CH4 is a target)")
 
 
+def _check_sounding(errors: list[str], geom: dict, gtype: str | None = None) -> None:
+    """
+    ``*GEOMETRY sounding`` and the keys it needs.
+
+    Any profile build needs ``lat`` (gravity); ``auto`` needs ``lon`` too;
+    ``surface`` needs at least one observation.  Observations given without
+    ``surface`` are ignored with a warning, so a config written when they
+    were inert does not change its profile silently; except ``obs_pres`` in
+    the solar geometry, which always sets the dry-air column for Xgas.
+    """
+    value = geom.get("sounding")
+    mode = (str(value).strip().lower() if value is not None else None)
+    if mode is not None and mode not in ("auto", "surface"):
+        mode = "file"
+    obs = [k for k in ("obs_temp", "obs_rh", "obs_pres") if geom.get(k) is not None]
+    # Observations that only a surface profile would use.
+    unused = [k for k in obs if not (gtype == "solar" and k == "obs_pres")]
+    if mode is None:
+        if unused:
+            logger.warning("GEOMETRY.%s: used only with sounding : surface; ignored",
+                           ", ".join(unused))
+        return
+    needed = ("lat", "lon") if mode == "auto" else ("lat",)
+    for name in needed:
+        if geom.get(name) is None:
+            _e(errors, f"GEOMETRY.{name}: required with sounding : {value} "
+               f"({'to find the nearest sounding and ' if mode == 'auto' else ''}"
+               f"for gravity in the hydrostatic heights)")
+    if mode == "surface" and not obs:
+        _e(errors, "GEOMETRY.sounding: surface needs at least one of obs_temp, "
+           "obs_rh, obs_pres")
+    if mode != "surface" and unused:
+        logger.warning("GEOMETRY.%s: used only with sounding : surface, not "
+                       "with a sounding; ignored", ", ".join(unused))
+
+
 def validate(raw: dict) -> None:
     """
     Validate a parsed config dict.
@@ -530,6 +623,29 @@ def validate(raw: dict) -> None:
            "after the release, P6-4). Set no_gas: False to fit the "
            "full single beam")
 
+    # Solar: the elevation comes from the ephemeris unless fixed, which needs
+    # the site and the UTC time of every spectrum.
+    if gtype == "solar" and geom.get("elev") is None:
+        for name in ("lat", "lon"):
+            if geom.get(name) is None:
+                _e(errors, f"GEOMETRY.{name}: required for solar (the sun's "
+                   f"elevation is computed from the site and each spectrum's "
+                   f"time), unless a fixed elev is set")
+        if (raw.get("DATA", {}) or {}).get("utc_offset") is None:
+            _e(errors, "DATA.utc_offset: required for solar unless a fixed elev "
+               "is set: the UTC offset of the times written in the files (for "
+               "MIDAC, the acquisition computer's clock, e.g. 1 for UK summer "
+               "time; 0 for Bruker OPUS, which writes UTC). An hour wrong "
+               "moves the airmass by up to 20%")
+
+    if gtype in ("emission", "solar"):
+        _check_sounding(errors, geom, gtype)
+    if gtype == "emission" and geom.get("dt_prox_from") is not None \
+            and geom.get("fit_dt_prox") is True:
+        _e(errors, f"GEOMETRY.dt_prox_from : {geom['dt_prox_from']} holds dt_prox "
+           f"per spectrum; it cannot be fitted as well (remove fit_dt_prox or "
+           f"set it to False)")
+
     # ------------------------------------------------------------------
     # *FIT sections
     # ------------------------------------------------------------------
@@ -553,16 +669,16 @@ def validate(raw: dict) -> None:
         _check_section(errors, fit, "FIT", label, known)
 
         # A gas in both roles is "dual" (experimental): an ambient
-        # part {GAS}_atm and a plume part {GAS}, each with its own LUT.  Layer
-        # only: emission carries its atmosphere in the AtmLayerLUTs and solar
-        # in vertical OD profiles, neither of which has a per-gas parameter
-        # that could be split this way.
+        # part {GAS}_atm and a plume part {GAS}, each with its own table.
+        # Layer and solar: emission
+        # carries its atmosphere in the AtmLayerLUTs, which have no per-gas
+        # parameter that could be split this way.
         both = sorted(set(_as_list(fit.get("atm_gases")))
                       & set(_as_list(fit.get("plume_gases"))))
-        if both and gtype != "layer":
+        if both and gtype not in ("layer", "solar"):
             _e(errors, f"{label}: {both} listed in both atm_gases and "
                f"plume_gases. A gas can take both roles (an ambient and a "
-               f"plume part) only in the layer geometry; got {gtype!r}")
+               f"plume part) only in the layer and solar geometries; got {gtype!r}")
 
         # Targets (species + diagnostic names)
         t_list = _as_list(fit.get("targets"))
@@ -593,6 +709,8 @@ def validate(raw: dict) -> None:
 
     for key in _TEMP_FROM:
         _check_temp_from(errors, fits, gtype, geom, key)
+
+    _check_shift_from(errors, fits)
 
     _check_path_tracer(errors, fits, geom, gtype)
 

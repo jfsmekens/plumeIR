@@ -125,6 +125,9 @@ class Key:
     inert : str or None
         Set when the key is read and checked but nothing acts on it in this
         version: why, for the reference.
+    keywords : tuple of str
+        For a ``path`` key: words that are values in their own right, not
+        file names (compared case-blind, never resolved or checked on disk).
     """
     section: str
     name: str
@@ -147,6 +150,12 @@ class Key:
     expect: str | None = None
     item: str = "name"
     inert: str | None = None
+    keywords: tuple[str, ...] = ()
+
+    def is_keyword(self, value: object) -> bool:
+        """Whether ``value`` is one of :attr:`keywords` (case-blind)."""
+        return (isinstance(value, str)
+                and value.strip().lower() in {k.lower() for k in self.keywords})
 
     def __post_init__(self) -> None:
         if self.type not in KEY_TYPES:
@@ -257,8 +266,6 @@ def _keys(*keys: Key) -> Mapping[tuple[str, str], Key]:
 _POSITIVE = dict(low=0.0, low_open=True)
 #: Read and checked, but nothing acts on it in v3.0 (developer, 2026-11-12:
 #: kept for the planned proximal-layer prior).
-_PLANNED_PROX = ("Not used in v3.0; planned as a prior for the proximal "
-                 "layer, with obs_temp and obs_rh")
 _GEO_LAYER = frozenset({LAYER})
 _GEO_EMISSION = frozenset({EMISSION})
 _GEO_SOLAR = frozenset({SOLAR})
@@ -282,6 +289,20 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         help="Only keep files with this extension (e.g. 0, spc)"),
     Key("DATA", "max_spec", "int", None, none="all", low=0.0, low_open=True,
         help="Maximum number of spectra to process (the earliest by acquisition time)"),
+    # Time.  The files carry
+    # the acquisition computer's clock (MIDAC) or UTC (Bruker OPUS).
+    Key("DATA", "utc_offset", "float", None, unit="hours", low=-14.0, high=14.0,
+        none="the zone the files state (UTC for Bruker OPUS); unknown for MIDAC, "
+             "whose times are then reported as recorded",
+        help="UTC offset of the times as written in the files: for MIDAC the "
+             "offset of the acquisition computer's clock (e.g. 1 for a laptop "
+             "on UK summer time), whatever the site's own time zone; Bruker "
+             "OPUS writes UTC, so 0. Overrides the files. Required for solar "
+             "unless elev is set"),
+    Key("DATA", "clock_offset_s", "float", 0.0, unit="s",
+        help="Correction for a computer clock that has drifted from true time, "
+             "added after the time-zone conversion: time_utc = recorded - "
+             "utc_offset + clock_offset_s"),
 
     # --- *MODEL --------------------------------------------------------------
     # RFM and HITRAN are located by RFMwrapper's own configuration
@@ -323,11 +344,17 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         help="Total geometric path length through plume and atmosphere"),
     Key("GEOMETRY", "atm_temp", "float", unit="K", **_POSITIVE,
         geometries=_GEO_LAYER, required=_GEO_LAYER,
-        help="Ambient atmospheric temperature"),
-    Key("GEOMETRY", "atm_pres", "float", unit="mbar", **_POSITIVE,
+        help="Ambient air temperature along the path, at the instrument: "
+             "the temperature at your location at the time of measurement. "
+             "The emission and solar geometries take the same quantity as "
+             "obs_temp; obs_temp in a layer config is an error"),
+    Key("GEOMETRY", "atm_pres", "float", unit="hPa", **_POSITIVE,
         geometries=_GEO_LAYER, required=_GEO_LAYER,
-        help="Ambient atmospheric pressure"),
-    Key("GEOMETRY", "plume_pres", "float", unit="mbar", **_POSITIVE,
+        help="Ambient air pressure along the path, at the instrument: the "
+             "pressure at your location at the time of measurement. The "
+             "emission and solar geometries take the same quantity as "
+             "obs_pres; obs_pres in a layer config is an error"),
+    Key("GEOMETRY", "plume_pres", "float", unit="hPa", **_POSITIVE,
         geometries=_GEO_LAYER, required=_GEO_LAYER,
         help="Plume gas pressure"),
     Key("GEOMETRY", "path_tracer", "str", None, choices=PATH_TRACERS,
@@ -374,6 +401,25 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
              "spectrum: off, report (measured and written), or apply (the "
              "wavenumber axis corrected before the fits, per spectrum; "
              "shift still fitted)"),
+    Key("PREPROCESS", "min_sun_fraction", "float", 0.2, low=0.0, high=1.0,
+        geometries=_GEO_SOLAR,
+        help="Spectra whose sun fraction (98th percentile of the single beam "
+             "over 1750-3000 cm-1, or over >= 4000 cm-1 for a NIR window, "
+             "against the full-sun level) is below this in any range the "
+             "windows use are skipped, or only flagged with full_sun : "
+             "trailing: a sun mostly outside the field of view, or cloud. 0 "
+             "keeps every spectrum. Below 0.2 the fits break down (2021-08-12 "
+             "data)"),
+    Key("PREPROCESS", "full_sun", "str", "series", choices=("series", "trailing"),
+        ignore_case=True, geometries=_GEO_SOLAR,
+        help="What the full-sun level (the 95th percentile of the spectra's "
+             "levels) is taken over: series, or trailing, the full_sun_window "
+             "minutes up to each spectrum, which needs no later spectra"),
+    Key("PREPROCESS", "full_sun_window", "float", 60.0, unit="min", low=0.0, low_open=True,
+        geometries=_GEO_SOLAR, help="full_sun : trailing: length of the window"),
+    Key("PREPROCESS", "full_sun_warmup", "int", 10, low=0, geometries=_GEO_SOLAR,
+        help="full_sun : trailing: a sun fraction resting on this many spectra "
+             "or fewer is marked provisional"),
     Key("PREPROCESS", "reference_spectra", "int", 10, low=1, geometries=_GEO_LAYER,
         help="Number of first spectra whose median top hull is the reference "
              "for the relative scale and temperature (taken from the start of "
@@ -384,32 +430,121 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         geometries=_GEO_EM_SOLAR, required=_GEO_EMISSION,
         none="no plume (solar)",
         help="Height of the plume centre above sea level"),
-    Key("GEOMETRY", "elev", "float", unit="degrees", low=0.0, high=90.0,
-        low_open=True, geometries=_GEO_EM_SOLAR, required=_GEO_EM_SOLAR,
-        geometry_defaults={SOLAR: 45.0},
-        help="Elevation angle of the line of sight above the horizon"),
+    Key("GEOMETRY", "elev", "float", None, unit="degrees", low=0.0, high=90.0,
+        low_open=True, geometries=_GEO_EM_SOLAR, required=_GEO_EMISSION,
+        none="solar: the sun's true elevation from the ephemeris, per spectrum",
+        help="Elevation angle of the line of sight above the horizon "
+             "(emission); solar: a fixed true solar elevation for every "
+             "spectrum, overriding the ephemeris (synthetic data, files "
+             "without usable times)"),
     Key("GEOMETRY", "obs_height", "float", unit="km", **_POSITIVE,
         geometries=_GEO_EM_SOLAR, required=_GEO_EM_SOLAR,
         help="Observer altitude above sea level"),
     Key("GEOMETRY", "atm_path", "path", geometries=_GEO_EM_SOLAR,
         required=_GEO_EM_SOLAR, must_exist="file", rfm_atm=True,
-        help="RFM-format atmosphere profile (a bare name is also looked for in RFM's atm directory)"),
+        help="RFM-format atmosphere profile (a bare name is also looked for "
+             "in RFM's atm directory); with a sounding or surface "
+             "observations, the climatology they are merged into"),
+    Key("GEOMETRY", "sounding", "path", None, geometries=_GEO_EM_SOLAR,
+        must_exist="file", rfm_atm=True, keywords=("auto", "surface"),
+        none="atm_path as it is",
+        help="Adjust atm_path to the day: a sounding file (University of "
+             "Wyoming CSV or text list); auto (download the sounding nearest "
+             "lat/lon and the series' median time); or surface (obs_temp, "
+             "obs_rh, obs_pres at the observer). Heights are rebuilt "
+             "hydrostatically; the profile built is written to the cache "
+             "and recorded in summary.txt"),
+    Key("GEOMETRY", "sounding_max_km", "float", 300.0, unit="km",
+        low=0.0, low_open=True, geometries=_GEO_EM_SOLAR,
+        help="sounding auto: farthest station accepted"),
+    Key("GEOMETRY", "sounding_max_hours", "float", 12.0, unit="h",
+        low=0.0, low_open=True, geometries=_GEO_EM_SOLAR,
+        help="sounding auto: farthest launch time from the series' median "
+             "time accepted"),
+
+    # --- *GEOMETRY, solar ------------------------------------------------
+    Key("GEOMETRY", "lat", "float", None, unit="degrees", low=-90.0, high=90.0,
+        geometries=_GEO_EM_SOLAR,
+        none="solar: required unless elev is set; emission: required with "
+             "sounding",
+        help="Site latitude, north positive"),
+    Key("GEOMETRY", "lon", "float", None, unit="degrees", low=-180.0, high=180.0,
+        geometries=_GEO_EM_SOLAR,
+        none="solar: required unless elev is set; emission: required with "
+             "sounding auto",
+        help="Site longitude, east positive"),
+    Key("GEOMETRY", "slant_path", "str", "ray_traced",
+        choices=("ray_traced", "plane_parallel"), ignore_case=True,
+        geometries=_GEO_SOLAR,
+        help="Slant path through the atmosphere: ray_traced (spherical "
+             "shells with refraction, RFM's upward ray) or plane_parallel "
+             "(the vertical path times 1/sin(elevation), for comparison; "
+             "0.2-1% off at 20-40 degrees, more below)"),
+    Key("GEOMETRY", "solar_strength", "float", 1.0, low=0.0, high=3.0,
+        geometries=_GEO_SOLAR,
+        help="Strength of the solar lines: an exponent on the solar "
+             "spectrum (a scaling of its optical depth), for an atlas whose "
+             "lines are deeper or shallower than this instrument sees them "
+             "(e.g. a disk-centre atlas against a full-disk view). The solar "
+             "spectrum itself is always on in solar fits"),
+    Key("GEOMETRY", "fit_solar_strength", "bool", True, geometries=_GEO_SOLAR,
+        help="Fit solar_strength per spectrum, starting from solar_strength "
+             "(measured 0.80-0.82 in the SO2 and N2O windows, 0.97 in the "
+             "HCl window)"),
+    Key("GEOMETRY", "solar_shift", "float", 0.0, unit="cm-1", geometries=_GEO_SOLAR,
+        help="Wavenumber shift added to the solar spectrum before it is put "
+             "on the model grid (exact, on the atlas's own sampling): the "
+             "atlas's offset from the telluric scale, which the fitted shift "
+             "cannot take since it moves both"),
+    Key("GEOMETRY", "min_elev", "float", 10.0, unit="degrees", low=0.0, high=90.0,
+        low_open=True, high_open=True, geometries=_GEO_SOLAR,
+        help="Spectra with a lower true solar elevation are skipped (counted "
+             "in the log): below ~10 degrees one profile no longer represents "
+             "the path"),
+    Key("GEOMETRY", "tracking", "str", "manual", choices=("manual", "active"),
+        ignore_case=True, geometries=_GEO_SOLAR,
+        help="How the sun was followed: manual (the disk is often partly cut "
+             "off; the elevation uncertainty is estimated per spectrum from "
+             "its signal level) or active (a sun tracker; pointing_error)"),
+    Key("GEOMETRY", "pointing_error", "float", 0.01, unit="degrees", low=0.0,
+        geometries=_GEO_SOLAR,
+        help="1-sigma pointing error of an active sun tracker"),
 
     # --- *GEOMETRY, emission -------------------------------------------------
     Key("GEOMETRY", "obs_temp", "float", None, unit="K", **_POSITIVE,
-        geometries=_GEO_EMISSION,
-        help="Observer-level ambient temperature",
-        inert=_PLANNED_PROX),
+        geometries=_GEO_EM_SOLAR, none="the climatology's",
+        help="sounding surface: air temperature at the observer, i.e. at "
+             "your location at the time of measurement (the offset tapers to "
+             "zero at the tropopause). The layer geometry takes the same "
+             "quantity as atm_temp; atm_temp in an emission or solar config "
+             "is an error"),
     Key("GEOMETRY", "obs_rh", "float", None, unit="%", low=0.0, high=100.0,
-        geometries=_GEO_EMISSION,
-        help="Observer-level relative humidity",
-        inert=_PLANNED_PROX),
+        low_open=True, geometries=_GEO_EM_SOLAR, none="the climatology's",
+        help="sounding surface: relative humidity over water at the observer "
+             "(the H2O scaling tapers to none 2 km above)"),
+    Key("GEOMETRY", "obs_pres", "float", None, unit="hPa", **_POSITIVE,
+        geometries=_GEO_EM_SOLAR, none="the climatology's",
+        help="Air pressure at the observer, i.e. at your location at the "
+             "time of measurement. With sounding surface, the whole profile's "
+             "pressures are scaled to it; in the solar geometry it also sets "
+             "the dry-air column for Xgas, always when given (otherwise the "
+             "profile's pressure at obs_height). The layer geometry takes the same "
+             "quantity as atm_pres; atm_pres in an emission or solar config is "
+             "an error"),
     Key("GEOMETRY", "fit_dt_prox", "bool", True, geometries=_GEO_EMISSION,
         help="Fit the proximal layer temperature offset"),
     Key("GEOMETRY", "dt_prox", "float", 0.0, unit="K", geometries=_GEO_EMISSION,
-        help="A priori proximal layer temperature offset"),
+        help="A priori proximal layer temperature offset (held at it when "
+             "fit_dt_prox is False)"),
+    Key("GEOMETRY", "dt_prox_from", "str", None, choices=("opaque_bt",),
+        ignore_case=True, geometries=_GEO_EMISSION, none="dt_prox as configured",
+        help="Hold dt_prox per spectrum from a measurement: opaque_bt, the "
+             "spectrum's opaque-band brightness temperature (the air at the "
+             "instrument) minus the profile's temperature at obs_height. "
+             "Needs the CO2 band below 700 cm-1 or the H2O band at "
+             "1450-1550 cm-1 in the spectra; not with fit_dt_prox : True"),
     Key("GEOMETRY", "fit_dt_dist", "bool", True, geometries=_GEO_EMISSION,
-        help="Fit the distal layer temperature offset"),
+        help="Fit the distal layer temperature offset (held at dt_dist when False)"),
     Key("GEOMETRY", "dt_dist", "float", 0.0, unit="K", geometries=_GEO_EMISSION,
         help="A priori distal layer temperature offset"),
     Key("GEOMETRY", "h2o_scaling", "int", 3, choices=(0, 1, 2, 3),
@@ -442,13 +577,40 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         choices=tuple(POSSIBLE_AEROSOLS), item="aerosol",
         help="Fit the aerosol composition (wt_SPECIES, H2SO4_aq only): True, False, "
              "or the aerosols whose composition is fitted"),
+    # Dual gases (a gas both ambient and in the plume): whether the ambient
+    # part {GAS}_atm is fitted.  Layer: fitted, as since M3b; solar: held at
+    # the a priori profile, because an equilibrated plume is spectrally almost
+    # ambient.
+    Key("RETRIEVAL", "fit_dual_atm", "flags", True, choices=tuple(POSSIBLE_GASES),
+        item="gas", geometries=frozenset({LAYER, SOLAR}),
+        geometry_defaults={SOLAR: False},
+        help="Fit the ambient part (GAS_atm) of a gas listed both in atm_gases "
+             "and plume_gases: True, False (held at the a priori), or the "
+             "gases whose ambient part is fitted"),
     Key("RETRIEVAL", "use_babs_aero", "bool", True,
         help="Use the aerosol absorption (Babs) rather than extinction (Bext)"),
+    # Two-stage fit (2026-12-01): a free fov can
+    # trap the solver far from the answer by widening lines instead of
+    # lowering columns (synthetic solar: R² 0.60 at a 6° elevation error,
+    # 1.000000 with fov held).  Default to be set by the layer and emission
+    # records.
+    Key("RETRIEVAL", "stage_fov", "bool", False, geometry_defaults={SOLAR: True},
+        help="Fit in two stages when fov is fitted: first with fov held at its "
+             "starting value, then everything from that solution with fov free "
+             "(guards against fov running away from a poor start; on by "
+             "default for solar, where the SO2 window needs it, off elsewhere, "
+             "where it costs 3-10x for no gain)"),
     Key("RETRIEVAL", "fit_fov", "bool", True,
         help="Fit the instrument field of view"),
+    # Start 0.04 (2026-12-01): fitted values are
+    # 0.045-0.065 on the MIDACs; from 0.021 the layer SO2 window put 18 of
+    # 418 spectra on its worse fov branch, from 0.04 none, and a solar fit
+    # from the sun's 0.0092 ran away.  Emission (Bruker, ~0.065) keeps its own.
     Key("RETRIEVAL", "fov", "float", 0.02, unit="rad", low=0.0, high=1.0,
         low_open=True, high_open=True,
-        help="A priori field of view"),
+        geometry_defaults={LAYER: 0.04, SOLAR: 0.04},
+        help="Field of view: the starting value when fit_fov is True, the "
+             "value used when it is False"),
     # Broad line-shape component (2026-11-23): off unless broad_frac > 0 or
     # fitted.  Fit once on a good subset of an instrument, then hold.
     Key("RETRIEVAL", "fit_broad_frac", "bool", False,
@@ -488,6 +650,11 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
     Key("PLOT", "regression", "str", "siegel", choices=RATIO_REGRESSIONS,
         ignore_case=True, help="Ratio regression: Siegel repeated medians, Theil-Sen, or odr "
              "(York et al. 2004, weighted by both columns' fit errors)"),
+    Key("PLOT", "color_by", "str", None, none="one colour for every spectrum",
+        help="Colour of the points on the ratio plots: a target (e.g. N2O, plume_temp), any "
+             "window's parameter or fit quality (FIT3_atm_temp, FIT1_R2), time, sun_fraction "
+             "(solar), tracer (layer: the path from *PATH; solar: XN2O), plume (the SO2 column, "
+             "else the first target's) or species (the y species' own colour)"),
     Key("PLOT", "rh", "float", None, unit="%", low=0.0, high=100.0, low_open=True,
         expect="a relative humidity in (0, 100] %", none="no H2O background",
         help="Relative humidity at collection, for the H2O background on ratio panels (layer)"),
@@ -528,6 +695,11 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         item="aerosol", none="inherit from *RETRIEVAL",
         help="Per-window override: fit the effective radius (r0_SPECIES) of every "
              "aerosol in this window (True / False) or of those named"),
+    Key("FIT", "fit_dual_atm", "flags", None, choices=tuple(POSSIBLE_GASES),
+        item="gas", geometries=frozenset({LAYER, SOLAR}),
+        none="inherit from *RETRIEVAL",
+        help="Per-window override: fit the ambient part (GAS_atm) of every dual "
+             "gas in this window (True / False) or of those named"),
     Key("FIT", "fit_wt", "flags", None, choices=tuple(POSSIBLE_AEROSOLS),
         item="aerosol", none="inherit from *RETRIEVAL",
         help="Per-window override: fit the composition (wt_SPECIES, H2SO4_aq only) "
@@ -548,6 +720,11 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         none="the window's own atm_temp",
         help="Label of an earlier window fitting atm_temp (e.g. FIT0); its "
              "per-spectrum value is held fixed here"),
+    Key("FIT", "shift_from", "str", None,
+        none="the a priori shift",
+        help="Label of an earlier window (e.g. FIT0); its per-spectrum fitted "
+             "shift is this window's starting shift, still fitted here. For a "
+             "window whose shift can lock onto a wrong solution"),
 )
 
 # =============================================================================

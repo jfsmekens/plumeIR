@@ -7,7 +7,7 @@ without knowing which subclass it is.
 
     LAYER     → LayerForwardModel
     EMISSION  → EmissionForwardModel
-    SOLAR     → SolarForwardModel  (per-spectrum airmass)
+    SOLAR     → SolarForwardModel  (per-spectrum solar elevation)
 
 Note: the ``TransmittanceForwardModel`` variant (layer geometry with a no-gas
 reference) is a preprocessing-driven choice, not a geometry one — it will be
@@ -31,7 +31,8 @@ def build_forward_model(
     window,
     wn_meas: np.ndarray,
     *,
-    airmass: float = 1.0,
+    elevation: float | None = None,
+    sigma_elev: float = 0.0,
 ) -> ForwardModel:
     """
     Build the forward model matching ``reference.geometry_type``.
@@ -40,8 +41,11 @@ def build_forward_model(
     ----------
     reference, params, geometry, retrieval, window, wn_meas
         The usual forward-model inputs.
-    airmass : float
-        Solar geometry only: the per-spectrum slant-path airmass.
+    elevation : float or None
+        Solar geometry only, and required there: the spectrum's true solar
+        elevation [deg].
+    sigma_elev : float
+        Solar geometry only: its 1σ uncertainty [deg].
 
     Returns
     -------
@@ -56,6 +60,8 @@ def build_forward_model(
         return EmissionForwardModel(reference, params, geometry, retrieval, window, wn_meas)
     if gtype is GeometryType.SOLAR:
         from plumeIR.forward.solar import SolarForwardModel
+        if elevation is None:
+            raise ValueError("solar forward model needs the spectrum's elevation")
         return SolarForwardModel(reference, params, geometry, retrieval, window,
-                                 wn_meas, airmass=airmass)
+                                 wn_meas, elevation=elevation, sigma_elev=sigma_elev)
     raise ValueError(f"No forward model for geometry type {gtype!r}")

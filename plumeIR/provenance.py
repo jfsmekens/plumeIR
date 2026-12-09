@@ -4,7 +4,7 @@ Versions of plumeIR and its companion packages, for the run record.
 plumeIR requires ``rfmwrapper`` and ``mieEODG`` at a minimum version only, so
 fixes to either reach users without a plumeIR release (decided 2026-11-13).
 The price is that two runs under the same plumeIR version may use different
-companion code, so every run folder records what was installed: the version,
+companion code, so every results folder records what was installed: the version,
 and the git commit where one can be found — from pip's record of a
 ``git+https`` install (``direct_url.json``), or by asking git in the source
 folder of an editable or development install (the folder holding the

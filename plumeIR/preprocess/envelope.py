@@ -210,6 +210,22 @@ def relative_planck(wn: np.ndarray, top: np.ndarray, ref: np.ndarray,
                           rms=float(np.sqrt(np.mean((r - g - lnf) ** 2))), n=int(use.sum()))
 
 
+#: Bands [cm⁻¹] opaque within metres in the thermal IR, where the
+#: brightness temperature is that of the air at the instrument: the CO2 ν2
+#: band and the H2O ν2 centre.  A spectrum reaching neither has no opaque
+#: points, and its 90th-percentile brightness temperature is not the air's.
+OPAQUE_BT_BANDS = ((610.0, 690.0), (1460.0, 1540.0))
+
+
+def covers_opaque_band(wn: np.ndarray) -> bool:
+    """True when ``wn`` spans one of :data:`OPAQUE_BT_BANDS` entirely."""
+    wn = np.asarray(wn, dtype=float)
+    if wn.size == 0:
+        return False
+    lo, hi = float(np.nanmin(wn)), float(np.nanmax(wn))
+    return any(lo <= a and hi >= b for a, b in OPAQUE_BT_BANDS)
+
+
 def opaque_brightness_temperature(wn: np.ndarray, y: np.ndarray) -> float:
     """
     The air temperature next to the instrument, from a calibrated radiance [K].

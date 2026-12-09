@@ -12,7 +12,7 @@ Drawing functions take an ``Axes`` and draw into it; no figures, no
   time.
 - :func:`draw_ratio_estimates`: one gas's ratio by several estimators,
   side by side.
-- :func:`draw_composition_donut`: a run's molar composition as a donut,
+- :func:`draw_composition_donut`: a series' molar composition as a donut,
   the whole to scale outside and the trace gases split out on an inner
   ring, every slice labelled with its gas and percentage (developer,
   2026-11-16: trace gases are invisible as slices of one ring).
@@ -38,9 +38,9 @@ from matplotlib.ticker import MaxNLocator
 from plumeIR._style import ANNOTATION_SIZE, MARKERS, discrete_colors, lighten
 from plumeIR.constants import PLOT_COLORS
 from plumeIR.analysis.data import is_mass_only
-from plumeIR.plotting.analysis import (
-    _break_segments, format_time_axis, pretty, ratio_label, time_values,
-)
+from plumeIR.labels import pretty
+from plumeIR.plotting.analysis import ratio_label
+from plumeIR.plotting.time_axis import break_segments, format_time_axis, time_values
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ def draw_moving_composition(
     t = mc.table
     x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
     v, e = mc.ratio(gas)
-    xb, vb, eb = _break_segments(x, t["segment"].to_numpy(), v, e)
+    xb, vb, eb = break_segments(x, t["segment"].to_numpy(), v, e)
     unit = f"{mc.width:g} min" if mc.unit == "minutes" else f"{mc.width:g} spectra"
     if band and np.isfinite(eb).any():
         ax.fill_between(xb, vb - eb, vb + eb, color=lighten(color, 0.5), alpha=0.35, lw=0,
@@ -144,7 +144,7 @@ def draw_residuals(ax: "Axes", residuals: pd.DataFrame, times: pd.DatetimeIndex,
     x, per_minute = time_values(times, time)
     r = residuals[gas].to_numpy(float)
     seg = np.zeros(len(r), int) if segment is None else segment
-    xb, rb = _break_segments(x, seg, r)
+    xb, rb = break_segments(x, seg, r)
     ax.plot(xb, rb, color=color, lw=0.6)
     ax.axhspan(-1, 1, color="0.85", zorder=0, lw=0)
     rms = float(np.sqrt(np.nanmean(r ** 2)))
@@ -205,7 +205,7 @@ def minor_gases(fractions: pd.Series, threshold: float | str = "auto") -> list[s
         Gases below it; ``'auto'``: those below the largest gap in log10
         fraction between consecutive gases (the largest kept out), so the
         split falls where the composition has a natural break (on the
-        example run between SO2 at 1.4% and HF at 0.06%).  At least two
+        example series between SO2 at 1.4% and HF at 0.06%).  At least two
         gases go into "other" and at least one stays, or none is merged.
 
     Returns
@@ -336,9 +336,10 @@ def draw_composition_donut(
     colors: dict | None = None,
     legend: bool = False,
     mass: bool = False,
+    warn: bool = True,
 ) -> None:
     """
-    A run's molar (or mass) composition as a donut, trace species split out
+    A series' molar (or mass) composition as a donut, trace species split out
     inside.
 
     The outer ring is the whole composition to scale, with the gases below
@@ -367,6 +368,8 @@ def draw_composition_donut(
     mass : bool
         Mass fractions over every species, aerosols included, instead of
         molar fractions over the gases.
+    warn : bool
+        Log the species not drawn (below); they are named on the figure anyway.
 
     Notes
     -----
@@ -382,7 +385,7 @@ def draw_composition_donut(
     t = t.rename(columns={col: "_f", col_err: "_e"})
     negative = t[t["_f"] <= 0]
     t = t[t["_f"] > 0]
-    if len(negative):
+    if len(negative) and warn:
         logger.warning("Composition donut: %s not drawn, fraction not positive (%s); "
                        "the species falls as the plume rises",
                        ", ".join(negative.index),
@@ -449,7 +452,7 @@ def draw_stacked_fractions(
     plus all the smaller ones below it, which for fractions spread over
     decades is close to the gas's own fraction, so the edges read off the
     axis directly.  Where neighbouring gases are of similar size (HF and HCl
-    on the example run, 5.8e-4 and 5.1e-4) the edge is their sum: read the
+    on the example series, 5.8e-4 and 5.1e-4) the edge is their sum: read the
     pie or the fractions table for those.  The bottom band starts at
     ``floor``.
 
@@ -513,12 +516,12 @@ def draw_stacked_fractions(
     handles = []
     for k, g in enumerate(order):
         upper = cum[:, k]
-        xb, lb, ub = _break_segments(x, seg, lower, upper)
+        xb, lb, ub = break_segments(x, seg, lower, upper)
         handles.append(ax.fill_between(xb, lb, ub, color=colors[g], alpha=alpha, lw=0,
                                        label=pretty(g)))
         if k < len(order) - 1:                 # the top edge is 1 by construction
             if errors and np.isfinite(cum_err[:, k]).any():
-                _, eb = _break_segments(x, seg, cum_err[:, k])
+                _, eb = break_segments(x, seg, cum_err[:, k])
                 ax.fill_between(xb, np.maximum(ub - eb, base if log else 0.0), ub + eb,
                                 color=_darken(colors[g], STRIP_DARKEN), alpha=STRIP_ALPHA,
                                 lw=0, zorder=2)

@@ -27,6 +27,7 @@ import pandas as pd
 from matplotlib.figure import Figure
 
 from plumeIR._style import ANNOTATION_SIZE, discrete_colors, lighten, style_context
+from plumeIR.labels import series_label
 from plumeIR.physics import rad
 from plumeIR.plotting.spectrum import _RAD_UNIT
 
@@ -38,22 +39,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WN_LABEL = "Wavenumber [cm$^{-1}$]"
-
-#: Column of ``preprocess.csv`` → axis label, for series and scatter plots.
-LABELS: dict[str, str] = {
-    "bkg_a": "Self-emission scale a",
-    "bkg_heldout_rms": "Background held-out rms [counts]",
-    "reg_eps": "Wavenumber scale ε",
-    "reg_lag_mid": "Lag at mid-range [cm$^{-1}$]",
-    "reg_s0": "Shift s0 [cm$^{-1}$]",
-    "reg_rms": "Lag rms [cm$^{-1}$]",
-    "env_peak": "Top-hull peak",
-    "env_peak_wn": "Peak position [cm$^{-1}$]",
-    "env_integral": "Integrated top hull",
-    "env_scale": "Relative scale f",
-    "env_bt_opaque": "Opaque-band air temperature [K]",
-    "dT": "Relative temperature ΔT [K]",
-}
 
 
 def _corr(x, y) -> float:
@@ -72,7 +57,7 @@ def _y_label(arc: "PreprocessArchive") -> str:
 def times(arc: "PreprocessArchive") -> tuple[np.ndarray, str]:
     """Minutes from the first spectrum, or the spectrum index when not timestamps."""
     try:
-        t = pd.to_datetime(pd.Index(arc.spectrum_ids))
+        t = pd.to_datetime(pd.Index(arc.spectrum_ids), format="ISO8601")
         return ((t - t.min()).total_seconds() / 60).to_numpy(), "Minutes from the first spectrum"
     except (ValueError, TypeError):
         return np.arange(len(arc), dtype=float), "Spectrum"
@@ -221,7 +206,7 @@ def draw_series(ax: "Axes", arc: "PreprocessArchive", column: str,
     if np.isfinite(r):
         ax.text(0.99, 0.88, f"r with {against_name} {r:+.2f}", transform=ax.transAxes,
                 ha="right", fontsize=ANNOTATION_SIZE)
-    ax.set_ylabel(LABELS.get(column, column), fontsize=8)
+    ax.set_ylabel(series_label(column), fontsize=8)
 
 
 def draw_scatter(ax: "Axes", x: pd.Series, y: pd.Series, x_label: str, y_label: str) -> None:
@@ -357,8 +342,8 @@ def save_preprocess_figures(arc: "PreprocessArchive", out_dir: Path,
                 for ax, (ycol, xcol) in zip(axes, pairs):
                     x = targets[xcol] if xcol == first else series_value(arc, xcol)
                     draw_scatter(ax, x, series_value(arc, ycol),
-                                 f"{xcol} (fitted)" if xcol == first else LABELS.get(xcol, xcol),
-                                 LABELS.get(ycol, ycol))
+                                 f"{xcol} (fitted)" if xcol == first else series_label(xcol),
+                                 series_label(ycol))
                 for ax in axes[len(pairs):]:
                     ax.set_visible(False)
                 fig.suptitle("Preprocessing against the fits")

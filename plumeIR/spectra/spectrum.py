@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import interp1d
 
+from plumeIR.ephemeris import SunObservation
 from plumeIR.exceptions import SpectrumIOError
 from plumeIR.spectra.spc import SPCFile, read_spc
 
@@ -249,7 +250,10 @@ class Spectrum:
     x_unit : str
         ``'wn'`` for wavenumber [cm⁻¹] or ``'wl'`` for wavelength [µm].
     timestamp : datetime or None
-        Acquisition time (local, naive).  ``None`` if not recoverable.
+        Acquisition time as recorded in the file (naive).  ``None`` if not
+        recoverable.  Its zone is ``recorded_utc_offset`` where the file
+        states it; otherwise it is the acquisition computer's clock, whose
+        offset only the config knows (``*DATA utc_offset``).
     filename : Path
         Source file path.
     spec_type : SpectrumType
@@ -260,6 +264,23 @@ class Spectrum:
         True if the file is a blackbody calibration measurement.
     bb_temp : float or None
         Blackbody target temperature [K].  None if not a blackbody file.
+    ils : InstrumentILS or None
+        Instrument line-shape settings read from the file.
+    recorded_utc_offset : float or None
+        UTC offset [h] of ``timestamp`` as the file states it: 0 for Bruker
+        OPUS, which writes UTC (``SRT`` agrees; the ``(GMT+n)`` after
+        ``TIM`` is the computer's zone label, not the stamp's zone).  None
+        when the file does not say (MIDAC).
+    duration_s : float or None
+        Acquisition duration [s] where the file records it (Bruker
+        ``Instrument.DUR``); used to refer ``time_utc`` to mid-acquisition.
+    time_utc : datetime or None
+        Mid-acquisition (where the duration is known) UTC time, timezone
+        aware; set from the ``*DATA`` keys by
+        :func:`plumeIR.spectra.timing.assign_utc_times`.
+    sun : SunObservation or None
+        Solar geometry of this spectrum (solar runs only), set before the
+        fits by :func:`plumeIR.preprocess.sun.observe_sun`.
     """
     x:            np.ndarray
     y:            np.ndarray
@@ -271,6 +292,10 @@ class Spectrum:
     is_blackbody: bool        = False
     bb_temp:      float | None = None
     ils:          InstrumentILS | None = None
+    recorded_utc_offset: float | None = None
+    duration_s:   float | None = None
+    time_utc:     datetime | None = None
+    sun:          SunObservation | None = None
 
     def __post_init__(self) -> None:
         # Ensure ascending spectral axis
@@ -310,18 +335,7 @@ class Spectrum:
         Bounds are in the same units as ``x_unit``.
         """
         mask = (self.x >= x_start) & (self.x <= x_stop)
-        return Spectrum(
-            x=self.x[mask].copy(),
-            y=self.y[mask].copy(),
-            x_unit=self.x_unit,
-            timestamp=self.timestamp,
-            filename=self.filename,
-            spec_type=self.spec_type,
-            metadata=self.metadata,
-            is_blackbody=self.is_blackbody,
-            bb_temp=self.bb_temp,
-            ils=self.ils,
-        )
+        return replace(self, x=self.x[mask].copy(), y=self.y[mask].copy())
 
     def resample(self, x_grid: np.ndarray) -> Spectrum:
         """
@@ -332,17 +346,7 @@ class Spectrum:
         """
         f = interp1d(self.x, self.y, kind="linear",
                      bounds_error=False, fill_value=np.nan)
-        return Spectrum(
-            x=x_grid.copy(),
-            y=f(x_grid),
-            x_unit=self.x_unit,
-            timestamp=self.timestamp,
-            filename=self.filename,
-            spec_type=self.spec_type,
-            metadata=self.metadata,
-            is_blackbody=self.is_blackbody,
-            bb_temp=self.bb_temp,
-            ils=self.ils,
+        return replace(self, x=x_grid.copy(), y=f(x_grid)
         )
 
     # ------------------------------------------------------------------
@@ -403,8 +407,9 @@ def _timestamp_from_bruker(opus: dict) -> datetime | None:
     Extract timestamp from a Bruker OPUS dict.
 
     Uses ``ScSm Data Parameter['DAT']`` (DD/MM/YYYY) and
-    ``ScSm Data Parameter['TIM']`` (HH:MM:SS.mmm (GMT±n)).
-    The timezone offset is ignored; local time is returned.
+    ``ScSm Data Parameter['TIM']`` (HH:MM:SS.mmm (GMT±n)).  The time is
+    UTC; the ``(GMT±n)`` label is the acquisition computer's zone and is
+    not applied (``Instrument.SRT`` agrees with TIM read as UTC).
     """
     try:
         sdp  = opus["ScSm Data Parameter"]
@@ -413,6 +418,15 @@ def _timestamp_from_bruker(opus: dict) -> datetime | None:
         return datetime.strptime(date + time, "%d/%m/%Y%H:%M:%S.%f")
     except (KeyError, ValueError, IndexError):
         return None
+
+
+def _bruker_duration(opus: dict) -> float | None:
+    """Acquisition duration [s] from ``Instrument.DUR``, or None."""
+    try:
+        dur = float(opus["Instrument"]["DUR"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return dur if np.isfinite(dur) and dur > 0 else None
 
 
 def _timestamp_from_spc(spc: "SPCFile") -> datetime | None:
@@ -540,6 +554,7 @@ def read_bruker(path: str | Path) -> Spectrum:
             metadata[section] = dict(opus[section])
 
     ils = _bruker_ils(metadata, x, path.name)
+    duration = _bruker_duration(opus)
 
     return Spectrum(
         x=x,
@@ -552,6 +567,12 @@ def read_bruker(path: str | Path) -> Spectrum:
         metadata=metadata,
         is_blackbody=is_bb,
         bb_temp=bb_temp,
+        # OPUS writes DAT/TIM in UTC: Instrument.SRT (Unix seconds, UTC by
+        # definition) equals TIM read as UTC (2019-09-11: 1568226516.878 =
+        # 18:28:36.878 UTC against TIM '18:28:36.878 (GMT+2)'); the (GMT+n)
+        # is the computer's zone label.
+        recorded_utc_offset=0.0,
+        duration_s=duration,
     )
 
 
@@ -760,7 +781,7 @@ def resolve_instrument_ils(retrieval, spectra):
       2. the value read from the data files
       3. ``FALLBACK_MAX_OPD_CM`` / the config default, with a warning
 
-    Resolved **once per run, not per spectrum**: a run is one instrument, and
+    Resolved **once per run, not per spectrum**: a series is one instrument, and
     letting the ILS drift between fits would be unphysical.  Spectra that
     disagree are warned about and the first value is used.
 
@@ -795,7 +816,7 @@ def resolve_instrument_ils(retrieval, spectra):
         if odd:
             logger.warning(
                 "Spectra disagree on %s (%r vs %r in %d of %d) — using the "
-                "first; a run should be one instrument",
+                "first; a series should be one instrument",
                 attr, first, odd[0], len(odd), len(vals),
             )
         src = next((i.source for i in found if getattr(i, attr) is not None), "")

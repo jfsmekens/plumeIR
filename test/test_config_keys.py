@@ -106,7 +106,7 @@ _NOT_KEYS = {
     (SolarGeometry, "GEOMETRY", "solar"),
     (Retrieval, "RETRIEVAL", None),
     (PlotConfig, "PLOT", None),
-    (PreprocessConfig, "PREPROCESS", "layer"),
+    (PreprocessConfig, "PREPROCESS", None),       # one class for every geometry
 ])
 def test_dataclass_fields_are_the_keys_the_geometry_reads(cls, section, geometry):
     field_names = {f.name for f in dataclasses.fields(cls)} - _NOT_KEYS.get(cls.__name__, set())
@@ -166,7 +166,8 @@ def test_physics_tables_hold_bounds_not_config_defaults():
     ("extra_retr", "seed_param : SO2"),
     ("extra_retr", "use_residual : True"),
     ("extra_geom", "use_source_e : True"),
-    ("extra_geom", "sounding : sonde.txt"),
+    # sounding came back 2026-12-01 (emission and solar; S6): see
+    # test_atmosphere.py
 ])
 def test_removed_keys_are_unknown(tmp_path, caplog, section, line):
     """A carried-over config still builds; the removed key is named in a warning."""
@@ -175,9 +176,10 @@ def test_removed_keys_are_unknown(tmp_path, caplog, section, line):
     assert f".{line.split()[0]}: unknown key" in caplog.text
 
 
-def test_only_the_proximal_prior_keys_are_inert():
+def test_no_key_is_inert():
+    # obs_temp / obs_rh were inert until sounding : surface (2026-12-01)
     inert = {(k.section, k.name) for k in keys.KEYS.values() if k.inert}
-    assert inert == {("GEOMETRY", "obs_temp"), ("GEOMETRY", "obs_rh")}
+    assert inert == set()
     # the aerosol *DEFAULTS sigma field stays only while the repository
     # configs set it (developer to decide, 2026-11-12)
     assert [k.name for k in keys.DEFAULTS_FIELDS["aerosol"].values() if k.inert] == ["sigma"]
@@ -331,9 +333,10 @@ def test_inactive_window_is_not_checked(tmp_path):
 def test_path_keys_come_from_the_catalogue():
     assert set(PATH_KEYS) == {
         ("DATA", "data_dir"), ("MODEL", "cache_dir"),
-        ("GEOMETRY", "atm_path"), ("PREPROCESS", "self_file"),
+        ("GEOMETRY", "atm_path"), ("GEOMETRY", "sounding"),
+        ("PREPROCESS", "self_file"),
     }
-    assert RFM_ATM_KEYS == {("GEOMETRY", "atm_path")}
+    assert RFM_ATM_KEYS == {("GEOMETRY", "atm_path"), ("GEOMETRY", "sounding")}
 
 
 def test_written_config_has_values_only(tmp_path):
@@ -513,3 +516,46 @@ def test_broad_component_fitted_adds_parameters(tmp_path):
 def test_broad_width_needs_the_component_on(tmp_path):
     with pytest.raises(ConfigError, match="fit_broad_width"):
         _build(tmp_path, extra_retr="fit_broad_width : True")
+
+
+# The air at the instrument: atm_* in layer, obs_* in emission and solar.
+# Under the other family's name it is an error, never ignored (2026-12-02).
+
+@pytest.mark.parametrize("name, other", [("obs_temp", "atm_temp"),
+                                         ("obs_pres", "atm_pres")])
+def test_observer_key_in_layer_is_an_error(tmp_path, name, other):
+    with pytest.raises(ConfigError, match=f"GEOMETRY.{name}: the layer geometry "
+                                          f"takes .* as {other}"):
+        _build(tmp_path, extra_geom=f"{name} : 285.0")
+
+
+@pytest.mark.parametrize("name, other", [("atm_temp", "obs_temp"),
+                                         ("atm_pres", "obs_pres")])
+def test_layer_key_in_emission_is_an_error(tmp_path, name, other):
+    from plumeIR.config.builder import build_from_config
+    from test_config import _minimal_emission_config
+    atm = tmp_path / "mls.atm"
+    atm.write_text("! dummy\n")
+    cfg = tmp_path / "emis.ini"
+    cfg.write_text(_minimal_emission_config(atm, extra_geom=f"{name} : 285.0"))
+    with pytest.raises(ConfigError, match=f"GEOMETRY.{name}: the emission geometry "
+                                          f"takes .* as {other}"):
+        build_from_config(cfg)
+
+
+@pytest.mark.parametrize("name, other", [("atm_temp", "obs_temp"),
+                                         ("atm_pres", "obs_pres")])
+def test_layer_key_in_solar_is_an_error(tmp_path, name, other):
+    from plumeIR.config.builder import build_from_config
+    from test_solar_spectrum import _config
+    with pytest.raises(ConfigError, match=f"GEOMETRY.{name}: the solar geometry "
+                                          f"takes .* as {other}"):
+        build_from_config(_config(tmp_path, f"{name} : 285.0"))
+
+
+def test_air_at_instrument_help_names_the_counterpart():
+    for name, other in (("atm_temp", "obs_temp"), ("atm_pres", "obs_pres"),
+                        ("obs_temp", "atm_temp"), ("obs_pres", "atm_pres")):
+        assert other in keys.lookup("GEOMETRY", name).help
+    assert keys.lookup("GEOMETRY", "atm_pres").unit == "hPa"
+    assert keys.lookup("GEOMETRY", "plume_pres").unit == "hPa"

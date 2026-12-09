@@ -1,5 +1,5 @@
 """
-The run output folder: one directory per run, written by any client.
+The results folder: one directory per run, written by any client.
 
     <output_dir>/<config stem>_<YYYYmmdd-HHMMSS>/
         config.ini         the config as run, every path resolved to absolute
@@ -11,10 +11,11 @@ The run output folder: one directory per run, written by any client.
                            fitted, ILS used, convergence and R² per window,
                            final ratio regressions, and with
                            a *PATH window the path check, and the
-                           whole-spectrum preprocessing's run-level results
+                           whole-spectrum preprocessing's series-level results
         preprocess.csv  one row per spectrum: the background and
                            registration measured before the fits (when either
-                           *PREPROCESS product is not off)
+                           *PREPROCESS product is not off); solar, the sun
+                           fraction, skipped spectra included
         preprocess.npz  the spectra as fitted, hulls, background, sub-band
                            lags: what the preprocessing plots draw
         fits.npz           every fit's measured, model and reference-continuum
@@ -29,8 +30,8 @@ The run output folder: one directory per run, written by any client.
 The command line uses it; a GUI can call the same functions.  Nothing here
 attaches a log handler (the client does) or draws anything.
 
-A finished folder is reopened with :func:`load_run` (config, results table
-and stored fits), which ``RunState.from_run_dir`` turns into the state the
+A finished folder is reopened with :func:`load_results` (config, results table
+and stored fits), which ``SeriesState.from_results_dir`` turns into the state the
 inspector draws.
 """
 
@@ -48,7 +49,7 @@ import numpy as np
 from plumeIR import __version__
 from plumeIR.config.parser import read_config, write_config
 from plumeIR.constants import LEGACY_PARAMETER_NAMES, POSSIBLE_AEROSOLS
-from plumeIR.exceptions import ConfigError, RunFolderError
+from plumeIR.exceptions import ConfigError, ResultsFolderError
 from plumeIR.path_tracer import PathReport
 from plumeIR.provenance import package_versions
 from plumeIR.retrieval.results import (
@@ -95,7 +96,7 @@ class RunInfo:
     stopped:     bool = False
 
 
-def make_run_dir(output_dir: str | Path, name: str,
+def make_results_dir(output_dir: str | Path, name: str,
                  when: datetime | None = None) -> Path:
     """
     Create a new, empty folder for one run.
@@ -130,9 +131,9 @@ def make_run_dir(output_dir: str | Path, name: str,
             candidate = parent / f"{base}_{n}"
 
 
-def write_resolved_config(raw: dict, run_dir: Path) -> Path:
+def write_resolved_config(raw: dict, results_dir: Path) -> Path:
     """
-    Write the config as run into the run folder.
+    Write the config as run into the results folder.
 
     Parameters
     ----------
@@ -140,21 +141,75 @@ def write_resolved_config(raw: dict, run_dir: Path) -> Path:
         The raw config with paths already resolved
         (:func:`~plumeIR.config.paths.resolve_config_paths`), so the copy can be
         rerun from where it sits.
-    run_dir : Path
-        The run folder.
+    results_dir : Path
+        The results folder.
 
     Returns
     -------
     Path
         The written file.
     """
-    path = run_dir / CONFIG_NAME
+    path = results_dir / CONFIG_NAME
     write_config(raw, path)
     return path
 
 
-def write_results(table: ResultsTable, run_dir: Path,
-                  tracer: PathReport | None = None) -> tuple[Path, Path]:
+def observation_table(spectra: Iterable) -> "pd.DataFrame":
+    """
+    Per-spectrum observation columns for the wide table.
+
+    ``time_utc`` (ISO 8601, every geometry; empty where the zone is
+    unknown) and, for solar spectra, ``sun_elev``, ``sun_az``,
+    ``sun_sigma_elev``, ``sun_fraction_mir``, ``sun_fraction_nir`` (only the
+    ranges the run's windows use),
+    ``sun_partial`` (part of the sun out of view), ``sun_below_min`` (only
+    where such spectra were fitted) and ``airmass_plane``
+    (``1/sin(sun_elev)``, for reference: each gas's own airmass, from its
+    slant table, is in the long table).
+
+    Parameters
+    ----------
+    spectra : iterable of Spectrum
+        The run's spectra as fitted.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by ``spectrum_id``, as the results tables are.
+    """
+    import pandas as pd
+
+    from plumeIR.retrieval.run import _spectrum_id
+
+    rows = []
+    for s in spectra:
+        t, sun = getattr(s, "time_utc", None), getattr(s, "sun", None)
+        if t is None and sun is None:
+            continue
+        row = {COL_SPECTRUM: _spectrum_id(s),
+               "time_utc": t.isoformat() if t is not None else None}
+        if sun is not None:
+            row.update(sun_elev=sun.elevation, sun_az=sun.azimuth,
+                       sun_sigma_elev=sun.sigma_elev,
+                       sun_fraction_mir=sun.sun_fraction_mir,
+                       sun_fraction_nir=sun.sun_fraction_nir,
+                       sun_partial=sun.partial, sun_below_min=sun.below_min,
+                       airmass_plane=sun.airmass)
+        rows.append(row)
+    if not rows:
+        return pd.DataFrame()
+    table = pd.DataFrame(rows).set_index(COL_SPECTRUM)
+    # A range no window uses is NaN throughout (preprocess/sun.py): not written.
+    unused = [c for c in table if c.startswith("sun_fraction_")
+              and table[c].isna().all()]
+    if "sun_below_min" in table and not table["sun_below_min"].any():
+        unused.append("sun_below_min")
+    return table.drop(columns=unused)
+
+
+def write_results(table: ResultsTable, results_dir: Path,
+                  tracer: PathReport | None = None,
+                  observations: "pd.DataFrame | None" = None) -> tuple[Path, Path]:
     """
     Write the long and wide results tables.
 
@@ -162,11 +217,14 @@ def write_results(table: ResultsTable, run_dir: Path,
     ----------
     table : ResultsTable
         The run's results (possibly of a stopped run).
-    run_dir : Path
-        The run folder.
+    results_dir : Path
+        The results folder.
     tracer : PathReport or None
         The path diagnostic (the ``*PATH`` window); its per-spectrum
         implied path is added to the wide table as ``tracer_path_km``.
+    observations : pandas.DataFrame or None
+        Per-spectrum observation columns (:func:`observation_table`): UTC
+        time and, for solar, the sun's elevation and its uncertainty.
 
     Returns
     -------
@@ -177,19 +235,24 @@ def write_results(table: ResultsTable, run_dir: Path,
         solution, ``ResultsTable.aerosol_components``); errors, fixed
         parameters and non-target windows are in the long table.
     """
-    long_csv, wide_csv = run_dir / LONG_NAME, run_dir / WIDE_NAME
+    long_csv, wide_csv = results_dir / LONG_NAME, results_dir / WIDE_NAME
     table.to_csv(long_csv)
     wide = table.wide()
+    xgas = table.xgas()
+    if not xgas.empty:            # Xgas of the target ambient gases (solar)
+        wide = wide.join(xgas, how="left")
     components = table.aerosol_components()
     if not components.empty:      # acid and water content of the aerosols
         wide = wide.join(components, how="left")
     if tracer is not None and tracer.best is not None:
         wide = wide.join(tracer.per_spectrum(), how="left")
+    if observations is not None and not observations.empty:
+        wide = wide.join(observations, how="left")
     wide.to_csv(wide_csv)
     return long_csv, wide_csv
 
 
-def write_preprocess(setup, run_dir: Path) -> list[Path]:
+def write_preprocess(setup, results_dir: Path) -> list[Path]:
     """
     Write the whole-spectrum preprocessing: ``preprocess.csv`` and ``.npz``.
 
@@ -197,26 +260,44 @@ def write_preprocess(setup, run_dir: Path) -> list[Path]:
     ----------
     setup : RunSetup
         Its ``preprocess_report``, ``spectra`` and ``windows`` are written.
-    run_dir : Path
+    results_dir : Path
 
     Returns
     -------
     list of Path
-        The files written; empty when both products were off.
+        The files written; empty when nothing was measured.  Solar writes
+        the table only.
     """
     from plumeIR.preprocess.archive import write_preprocess_archive
     report = getattr(setup, "preprocess_report", None)
-    if report is None or (report.background == "off" and report.registration == "off"):
+    if report is None or not report.measured:
         return []
-    path = run_dir / PREP_NAME
+    path = results_dir / PREP_NAME
     report.table.to_csv(path, index=False)
     written = [path]
+    if report.sun:                # solar: numbers only, nothing to draw
+        return written
     archive = write_preprocess_archive(
         report, setup.spectra, setup.windows,
-        setup.retrieval.geometry_type.name.lower(), run_dir)
+        setup.retrieval.geometry_type.name.lower(), results_dir)
     if archive is not None:
         written.append(archive)
     return written
+
+
+def _profile_lines(setup) -> list[str]:
+    """The profile built from a sounding or surface data, if any."""
+    record = getattr(setup, "profile", None)
+    return record.summary_lines() if record is not None else []
+
+
+def _solar_lines(setup) -> list[str]:
+    """The solar line atlas of a solar run: file, SHA-256, citation."""
+    if setup.retrieval.geometry_type.name.lower() != "solar":
+        return []
+    from plumeIR.reference.solar_spectrum import summary_lines
+    dry_air = getattr(setup, "dry_air", None)
+    return summary_lines() + (dry_air.summary_lines() if dry_air is not None else [])
 
 
 def preprocess_summary(setup, info: RunInfo) -> str:
@@ -242,6 +323,8 @@ def preprocess_summary(setup, info: RunInfo) -> str:
         f"spectra loaded  {setup.n_spectra}",
         f"ILS             max_opd {retrieval.max_opd:.5f} cm, "
         f"apod {retrieval.apod_type!r}, fov a priori {retrieval.fov:g} rad",
+        *_profile_lines(setup),
+        *_solar_lines(setup),
         "",
     ]
     report = getattr(setup, "preprocess_report", None)
@@ -252,7 +335,8 @@ def preprocess_summary(setup, info: RunInfo) -> str:
 
 def run_summary(setup, table: ResultsTable, info: RunInfo,
                 ratios: dict | None = None,
-                tracer: PathReport | None = None) -> str:
+                tracer: PathReport | None = None,
+                full_sun_ratios: dict | None = None) -> str:
     """
     A short plain-text account of a run.
 
@@ -266,11 +350,14 @@ def run_summary(setup, table: ResultsTable, info: RunInfo,
         How it was run.
     ratios : dict or None
         Final ratio regressions, ``(y, x)`` → ``RatioFit`` or ``None``
-        (``RunState.final_ratios``), over every fitted spectrum.
+        (``SeriesState.final_ratios``), over every fitted spectrum.
     tracer : PathReport or None
         The path diagnostic (:func:`plumeIR.path_tracer.tracer_report`):
         the implied path per window, ambient VMRs and ratio intercepts at
         both paths.
+    full_sun_ratios : dict or None
+        Solar: the same regressions over the spectra with the whole sun in
+        view (not ``sun_partial``), listed beside the others.
 
     Returns
     -------
@@ -305,6 +392,8 @@ def run_summary(setup, table: ResultsTable, info: RunInfo,
         f"ILS             max_opd {retrieval.max_opd:.5f} cm, "
         f"apod {retrieval.apod_type!r}, fov a priori {retrieval.fov:g} rad"
         + (" (fitted)" if retrieval.fit_fov else " (fixed)"),
+        *_profile_lines(setup),
+        *_solar_lines(setup),
         "",
     ]
     rows = []
@@ -326,8 +415,9 @@ def run_summary(setup, table: ResultsTable, info: RunInfo,
                     rows)
     if ratios:
         rows = []
-        for (y, x), fit in ratios.items():
-            name = f"{y}/{x}"
+        listed = [(f"{y}/{x}", fit) for (y, x), fit in ratios.items()]
+        listed += [(f"{y}/{x} full sun", fit) for (y, x), fit in (full_sun_ratios or {}).items()]
+        for name, fit in listed:
             if fit is None:
                 rows.append([name, "", "", "(fewer than 3 points)", "", "", ""])
                 continue
@@ -339,17 +429,17 @@ def run_summary(setup, table: ResultsTable, info: RunInfo,
     if tracer is not None:
         lines += [""] + _tracer_lines(tracer, ratios)
     char = getattr(setup, "preprocess_report", None)
-    if char is not None and (char.background != "off" or char.registration != "off"):
+    if char is not None and char.measured:
         lines += [""] + char.summary_lines()
     lines += [
         "",
         f"{LONG_NAME:<18}every parameter of every fit, with errors",
         f"{WIDE_NAME:<18}target species per spectrum (gases molec/cm2, aerosols g/m2)",
-        f"{FITS_NAME:<18}every fit's spectra, for plumeIR RUN_FOLDER --inspect",
+        f"{FITS_NAME:<18}every fit's spectra, for plumeIR RESULTS_FOLDER --inspect",
     ]
-    if char is not None and (char.background != "off" or char.registration != "off"):
-        lines.append(f"{PREP_NAME:<18}background and registration per spectrum, "
-                     f"measured before the fits")
+    if char is not None and char.measured:
+        what = "sun fraction" if char.sun else "background and registration"
+        lines.append(f"{PREP_NAME:<18}{what} per spectrum, measured before the fits")
     return "\n".join(lines) + "\n"
 
 
@@ -398,7 +488,7 @@ def _tracer_lines(tracer: PathReport, ratios: dict | None) -> list[str]:
     return lines
 
 
-def write_summary(text: str, run_dir: Path) -> Path:
+def write_summary(text: str, results_dir: Path) -> Path:
     """
     Write the run summary.
 
@@ -406,15 +496,15 @@ def write_summary(text: str, run_dir: Path) -> Path:
     ----------
     text : str
         From :func:`run_summary`.
-    run_dir : Path
-        The run folder.
+    results_dir : Path
+        The results folder.
 
     Returns
     -------
     Path
         The written file.
     """
-    path = run_dir / SUMMARY_NAME
+    path = results_dir / SUMMARY_NAME
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -514,7 +604,7 @@ def _covariances(fits: list) -> tuple[list[str], np.ndarray]:
     return varied, out
 
 
-def write_fits(items: Iterable, run_dir: Path) -> Path:
+def write_fits(items: Iterable, results_dir: Path) -> Path:
     """
     Store every fit of a run in ``fits.npz``, for inspection after the run.
 
@@ -523,8 +613,8 @@ def write_fits(items: Iterable, run_dir: Path) -> Path:
     items : iterable of SpectrumFits
         The run's stream items, in any order (a parallel run's completion
         order); stored in input order.  A stopped run stores what finished.
-    run_dir : Path
-        The run folder.
+    results_dir : Path
+        The results folder.
 
     Returns
     -------
@@ -600,8 +690,8 @@ def write_fits(items: Iterable, run_dir: Path) -> Path:
         arrays[f"{w}.varied"] = np.asarray(varied, dtype=str)
         arrays[f"{w}.covariance"] = cov
 
-    path = run_dir / FITS_NAME
-    tmp = run_dir / (FITS_NAME + ".part")
+    path = results_dir / FITS_NAME
+    tmp = results_dir / (FITS_NAME + ".part")
     with open(tmp, "wb") as fh:
         np.savez_compressed(fh, **arrays)
     os.replace(tmp, path)
@@ -681,7 +771,7 @@ class FitArchive:
         key = f"{window}.covariance"
         if key not in self._a:
             raise KeyError(f"{window}: no covariances stored (fits.npz format 1)")
-        # A run folder written before 2026-11-19 stores former parameter names.
+        # A results folder written before 2026-11-19 stores former parameter names.
         names = [LEGACY_PARAMETER_NAMES.get(str(v), str(v))
                  for v in self._a[f"{window}.varied"]]
         for name in (a, b):
@@ -696,13 +786,13 @@ class FitArchive:
             return np.where(ok, c[:, i, j] / np.sqrt(np.where(ok, var_a * var_b, 1.0)), np.nan)
 
 
-def read_fits(run_dir: str | Path) -> FitArchive:
+def read_fits(results_dir: str | Path) -> FitArchive:
     """
-    Read a run folder's ``fits.npz``.
+    Read a results folder's ``fits.npz``.
 
     Parameters
     ----------
-    run_dir : str or Path
+    results_dir : str or Path
 
     Returns
     -------
@@ -710,13 +800,13 @@ def read_fits(run_dir: str | Path) -> FitArchive:
 
     Raises
     ------
-    RunFolderError
+    ResultsFolderError
         If the file is missing (a run written before fits were stored) or of
         an unknown layout.
     """
-    path = Path(run_dir).expanduser() / FITS_NAME
+    path = Path(results_dir).expanduser() / FITS_NAME
     if not path.is_file():
-        raise RunFolderError(
+        raise ResultsFolderError(
             f"{path.parent} has no {FITS_NAME}: it was written before runs "
             f"stored their fits (plumeIR M3c, 2026-11-12), so its fits cannot "
             f"be shown. Its tables are complete; rerun its {CONFIG_NAME} to "
@@ -725,19 +815,19 @@ def read_fits(run_dir: str | Path) -> FitArchive:
         arrays = {k: npz[k] for k in npz.files}
     version = int(arrays.get("format", -1))
     if version not in FITS_FORMATS_READ:
-        raise RunFolderError(f"{path}: layout version {version}, this plumeIR "
+        raise ResultsFolderError(f"{path}: layout version {version}, this plumeIR "
                              f"reads versions {FITS_FORMATS_READ}")
     return FitArchive(arrays)
 
 
 @dataclass(frozen=True)
-class StoredRun:
+class StoredResults:
     """
-    A finished run, reopened from its folder.
+    A results folder, reopened.
 
     Attributes
     ----------
-    run_dir : Path
+    results_dir : Path
     config : dict
         The typed config objects (``build_from_raw``) of the run's
         ``config.ini``: ``'geometry'``, ``'retrieval'``, ``'windows'``,
@@ -748,15 +838,15 @@ class StoredRun:
         ``fits.npz``; ``None`` only when loaded with ``require_fits=False``
         from a run written before fits were stored (2026-11-12).
     """
-    run_dir: Path
+    results_dir: Path
     config:  dict
     table:   ResultsTable
     fits:    FitArchive | None
 
 
-def load_run(run_dir: str | Path, *, require_fits: bool = True) -> StoredRun:
+def load_results(results_dir: str | Path, *, require_fits: bool = True) -> StoredResults:
     """
-    Reopen a finished run's folder: its config, results table and fits.
+    Reopen a results folder: its config, results table and fits.
 
     Nothing is refitted and no reference is built.  The config is rebuilt
     from ``config.ini`` (written with every path resolved), so the files it
@@ -764,7 +854,7 @@ def load_run(run_dir: str | Path, *, require_fits: bool = True) -> StoredRun:
 
     Parameters
     ----------
-    run_dir : str or Path
+    results_dir : str or Path
     require_fits : bool
         ``False`` accepts a folder without ``fits.npz`` (a run written
         before fits were stored), with ``fits`` ``None``: enough for the
@@ -772,40 +862,40 @@ def load_run(run_dir: str | Path, *, require_fits: bool = True) -> StoredRun:
 
     Returns
     -------
-    StoredRun
+    StoredResults
 
     Raises
     ------
-    RunFolderError
+    ResultsFolderError
         If the folder or one of its files is missing, its config no longer
         validates, or its table and fits hold different spectra.
     """
     from plumeIR.config.builder import build_from_raw
 
-    run_dir = Path(run_dir).expanduser().resolve()
-    if not run_dir.is_dir():
-        raise RunFolderError(f"Run folder not found: {run_dir}")
+    results_dir = Path(results_dir).expanduser().resolve()
+    if not results_dir.is_dir():
+        raise ResultsFolderError(f"Results folder not found: {results_dir}")
     for name in (CONFIG_NAME, LONG_NAME):
-        if not (run_dir / name).is_file():
-            raise RunFolderError(f"{run_dir} is not a complete plumeIR run "
+        if not (results_dir / name).is_file():
+            raise ResultsFolderError(f"{results_dir} is not a complete plumeIR results "
                                  f"folder: {name} is missing")
-    fits = read_fits(run_dir) if require_fits or (run_dir / FITS_NAME).is_file() \
+    fits = read_fits(results_dir) if require_fits or (results_dir / FITS_NAME).is_file() \
         else None
     try:
-        config = build_from_raw(read_config(run_dir / CONFIG_NAME),
-                                base_dir=run_dir)
+        config = build_from_raw(read_config(results_dir / CONFIG_NAME),
+                                base_dir=results_dir)
     except ConfigError as exc:
-        raise RunFolderError(f"{run_dir / CONFIG_NAME} no longer builds "
+        raise ResultsFolderError(f"{results_dir / CONFIG_NAME} no longer builds "
                              f"(a file it names may have moved): {exc}") from exc
-    table = ResultsTable.from_csv(run_dir / LONG_NAME)
+    table = ResultsTable.from_csv(results_dir / LONG_NAME)
 
     ids = [str(s) for s in table.df[COL_SPECTRUM].drop_duplicates()]
     if fits is not None and ids != fits.spectrum_ids:
-        raise RunFolderError(
-            f"{run_dir}: {LONG_NAME} ({len(ids)} spectra) and {FITS_NAME} "
+        raise ResultsFolderError(
+            f"{results_dir}: {LONG_NAME} ({len(ids)} spectra) and {FITS_NAME} "
             f"({len(fits)} spectra) do not hold the same spectra in the same "
             f"order")
-    return StoredRun(run_dir=run_dir, config=config, table=table, fits=fits)
+    return StoredResults(results_dir=results_dir, config=config, table=table, fits=fits)
 
 
 def _table(header: list[str], rows: list[list[str]], gap: int = 2) -> list[str]:

@@ -1,7 +1,7 @@
 """
 Tests for M3: ratio settings in the config, the run state, the panels, the
 command line's canvas and its --plot / --save-plots flags; and for M3c: the
-stored fits (fits.npz), RunState.from_run_dir / select, the inspector and
+stored fits (fits.npz), SeriesState.from_results_dir / select, the inspector and
 --inspect.
 
 Synthetic throughout: two windows (SO2 in FIT0, HCl in FIT1) whose columns
@@ -26,15 +26,17 @@ import plumeIR.__main__ as cli
 from plumeIR.config.builder import build_from_raw
 from plumeIR.config.objects import (
     DataConfig, FitWindowConfig, GeometryType, LayerGeometry, ModelConfig,
-    PlotConfig, Retrieval,
+    PlotConfig, Retrieval, SolarGeometry,
 )
 from plumeIR.config.parser import read_config, write_config
 from plumeIR.exceptions import ConfigError
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
 from plumeIR.pipeline import RunSetup, collect_run
+from plumeIR.quantities import QuantityError
 from plumeIR.plotting.canvas import AnalysisCanvas, save_final_figures, window_titles
 from plumeIR.plotting.panels import FitPanel, RatioPanel, TimeSeriesPanel
-from plumeIR.plotting.state import RunState, fit_ratio
+from plumeIR.plotting.ratio_fit import fit_ratio
+from plumeIR.plotting.state import SeriesState
 from plumeIR.retrieval.results import FitResult, ResultsTable
 from plumeIR.retrieval.run import SpectrumFits
 
@@ -142,8 +144,8 @@ def _item(i: int, n: int, fail: bool = False) -> SpectrumFits:
     ))
 
 
-def _fed(setup: RunSetup, order=None, fail: int | None = None) -> RunState:
-    state = RunState.for_run(setup)
+def _fed(setup: RunSetup, order=None, fail: int | None = None) -> SeriesState:
+    state = SeriesState.for_run(setup)
     n = setup.n_spectra
     for i in (order if order is not None else range(n)):
         state.add(_item(i, n, fail=i == fail))
@@ -316,7 +318,7 @@ class TestRunState:
         live = _fed(setup, order=[1, 0, 2, 3, 5, 4, 6, 7, 8, 9, 11, 10])
         items = [_item(i, 12) for i in range(12)]
         table = collect_run(setup, items)
-        loaded = RunState.from_table(table, setup.plot)
+        loaded = SeriesState.from_table(table, setup.plot)
         assert loaded.targets == live.targets
         for sp in ("SO2", "HCl"):
             np.testing.assert_array_equal(loaded.column(sp)[0], live.column(sp)[0])
@@ -327,20 +329,20 @@ class TestRunState:
         setup = _setup()
         table = collect_run(setup, [_item(i, 12) for i in range(12)])
         table.to_csv(tmp_path / "results_long.csv")
-        loaded = RunState.from_table(ResultsTable.from_csv(tmp_path / "results_long.csv"),
+        loaded = SeriesState.from_table(ResultsTable.from_csv(tmp_path / "results_long.csv"),
                                      setup.plot)
         assert loaded.ratio_fit(("HCl", "SO2")).slope == pytest.approx(RATIO, rel=1e-9)
 
     def test_mass_ratio_with_an_aerosol(self):
-        state = RunState(["SO2", "ASH"], ratios=[("ASH", "SO2")])
+        state = SeriesState(["SO2", "ASH"], ratios=[("ASH", "SO2")])
         assert state.is_mass_ratio(("ASH", "SO2"))
-        assert not RunState(["SO2", "HCl"]).is_mass_ratio(("HCl", "SO2"))
+        assert not SeriesState(["SO2", "HCl"]).is_mass_ratio(("HCl", "SO2"))
 
     def test_background_columns(self):
         from plumeIR.config.objects import EmissionGeometry
         from plumeIR.units import rh_to_vmr, vmr_to_scd
         geom = _setup().geometry
-        state = RunState(["SO2", "CO2", "H2O", "HCl"], geometry=geom,
+        state = SeriesState(["SO2", "CO2", "H2O", "HCl"], geometry=geom,
                          background={"CO2": 415.0}, rh=50.0)
         expected = vmr_to_scd(415.0, geom.pathlength, temp=geom.atm_temp,
                               pres=geom.atm_pres)
@@ -352,27 +354,27 @@ class TestRunState:
         x_bg, y_bg = state.ratio_background(("CO2", "SO2"))
         assert np.isnan(x_bg) and y_bg == pytest.approx(expected)     # SO2: none
         # The typical default applies when no value is given; no RH, no H2O.
-        default = RunState(["CO2", "H2O"], geometry=geom)
+        default = SeriesState(["CO2", "H2O"], geometry=geom)
         assert default.background_column("CO2") == pytest.approx(expected * 420 / 415)
         assert np.isnan(default.background_column("H2O"))
         # Emission: no single ambient path.
-        emis = RunState(["CO2"], geometry=EmissionGeometry(
+        emis = SeriesState(["CO2"], geometry=EmissionGeometry(
             plume_height=1.0, plume_thickness=0.4, elev=25.0, obs_height=0.5,
             atm_path=Path("x.atm")))
         assert np.isnan(emis.background_column("CO2"))
 
     def test_only_a_live_run_has_spectra(self):
         setup = _setup()
-        loaded = RunState.from_table(collect_run(setup, [_item(i, 12) for i in range(12)]),
+        loaded = SeriesState.from_table(collect_run(setup, [_item(i, 12) for i in range(12)]),
                                      setup.plot)
         assert _fed(setup).has_spectra and not loaded.has_spectra
 
     def test_ratio_species_must_be_targets(self):
         with pytest.raises(ValueError, match="not targets"):
-            RunState(["SO2"], ratios=[("HCl", "SO2")])
+            SeriesState(["SO2"], ratios=[("HCl", "SO2")])
 
     def test_add_needs_the_run(self):
-        state = RunState.from_table(collect_run(_setup(), [_item(0, 1)]))
+        state = SeriesState.from_table(collect_run(_setup(), [_item(0, 1)]))
         with pytest.raises(RuntimeError, match="for_run"):
             state.add(_item(1, 2))
 
@@ -419,7 +421,7 @@ class TestPanels:
     def test_fit_panel_waits_for_its_window(self):
         fig = Figure()
         ax, ax_res = fig.subplots(2, 1)
-        FitPanel(ax, ax_res, "FIT0").update(RunState(["SO2"]))
+        FitPanel(ax, ax_res, "FIT0").update(SeriesState(["SO2"]))
         assert len(ax.lines[0].get_xdata()) == 0
 
     def test_time_series_panel(self):
@@ -451,7 +453,7 @@ class TestPanels:
             np.testing.assert_array_equal(line.get_ydata(), [0.5])
 
     def test_time_series_aerosols_dashed_and_open(self):
-        state = RunState(["SO2", "ASH"])
+        state = SeriesState(["SO2", "ASH"])
         ax = Figure().add_subplot()
         TimeSeriesPanel(ax).update(state)
         so2, ash = ax.lines
@@ -470,15 +472,13 @@ class TestPanels:
         assert ax.containers[0].lines[0].get_alpha() == RatioPanel.OUTSIDE_ALPHA
         fit = state.ratio_fit(("HCl", "SO2"), last=state.scroll)
         assert ax.get_legend() is None
-        title = ax.get_title(loc="left")
+        title, details = ax.get_title(loc="left").split("\n")      # two lines
         assert f"{fit.slope:.4g}" in title
-        assert "\n" not in title                                   # one line
         assert RatioPanel.scope(state) == "Ratios: ODR, latest 5 of 5 spectra"
         intercept = next(l for l in ax.lines if l.get_label().startswith("Intercept"))
         assert intercept.get_ydata()[0] == pytest.approx(fit.intercept)
         assert intercept.get_linestyle() == "--"
-        right = ax.get_title(loc="right")
-        assert "intercept" in right and "ambient" not in right     # HCl: none
+        assert "intercept" in details and "ambient" not in details     # HCl: none
         whole = Figure().add_subplot()
         RatioPanel(whole, ("HCl", "SO2"), live=False).update(state)
         assert RatioPanel.scope(state, live=False) == "Ratios: ODR, all 12 spectra"
@@ -489,7 +489,7 @@ class TestPanels:
 # =============================================================================
 
     def test_ratio_panel_background_line(self):
-        state = RunState(["SO2", "HCl"], ratios=[("HCl", "SO2")],
+        state = SeriesState(["SO2", "HCl"], ratios=[("HCl", "SO2")],
                          geometry=_setup().geometry, background={"HCl": 0.01})
         fig = Figure()
         ax = fig.add_subplot()
@@ -501,7 +501,7 @@ class TestPanels:
         # SO2 has no background, so the no-plume point sits at x = 0.
         assert ambient.get_xdata()[0] == 0.0
         assert ambient.get_ydata()[0] == pytest.approx(state.background_column("HCl"))
-        assert "ambient " in ax.get_title(loc="right")
+        assert "ambient " in ax.get_title(loc="left")
         _, labels = RatioPanel.legend_handles()
         assert "Ambient (predicted)" in labels and "Newest" in labels
         _, labels = RatioPanel.legend_handles(intercept=False, ambient=False, live=False)
@@ -515,15 +515,15 @@ class TestPanels:
         fig = Figure()
         ax = fig.add_subplot()
         RatioPanel(ax, ("HCl", "SO2")).update(state)
-        right = ax.get_title(loc="right")
-        assert "intercept" not in right and "ambient (" in right
+        title = ax.get_title(loc="left")
+        assert "intercept" not in title and "ambient (" in title
 
 
 class TestCanvas:
 
     def test_layout_and_update(self, tmp_path):
         setup = _setup()
-        state = RunState.for_run(setup)
+        state = SeriesState.for_run(setup)
         canvas = AnalysisCanvas(state, window_titles(setup.windows), label="layer")
         # 2 fit + 2 residual axes, time series, one ratio.
         assert len(canvas.fig.axes) >= 6
@@ -541,7 +541,7 @@ class TestCanvas:
 
     def test_emission_key_names_the_clear_sky(self):
         from plumeIR.config.objects import EmissionGeometry
-        state = RunState(["SO2"], windows={"FIT0": None}, geometry=EmissionGeometry(
+        state = SeriesState(["SO2"], windows={"FIT0": None}, geometry=EmissionGeometry(
             plume_height=1.0, plume_thickness=0.4, elev=25.0, obs_height=0.5,
             atm_path=Path("x.atm")))
         canvas = AnalysisCanvas(state)
@@ -561,7 +561,7 @@ class TestCanvas:
     def test_final_figures_from_a_saved_table(self, tmp_path):
         setup = _setup()
         collect_run(setup, [_item(i, 12) for i in range(12)]).to_csv(tmp_path / "r.csv")
-        state = RunState.from_table(ResultsTable.from_csv(tmp_path / "r.csv"), setup.plot)
+        state = SeriesState.from_table(ResultsTable.from_csv(tmp_path / "r.csv"), setup.plot)
         written = save_final_figures(state, tmp_path / "plots")
         assert sorted(p.name for p in written) == ["canvas.png", "ratio_HCl_SO2.png",
                                                    "timeseries.png"]
@@ -598,7 +598,7 @@ class TestCommandLinePlots:
             real(self, *a, **kw)
         monkeypatch.setattr(AnalysisCanvas, "__init__", spy)
 
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_ini(tmp_path)), "--save-plots", "--parallel",
                          "--output-dir", str(out)]) == 0
         assert built == [False, False]          # live canvas and final: no window
@@ -611,7 +611,7 @@ class TestCommandLinePlots:
             assert (plots / name).is_file(), name
 
     def test_redraw_interval_zero_draws_every_spectrum(self, tmp_path, patched):
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_ini(tmp_path)), "--save-plots", "--redraw-interval", "0",
                          "--output-dir", str(out)]) == 0
         frames = sorted(p.name for p in (_run_dir(out) / "plots" / "frames").iterdir())
@@ -623,7 +623,7 @@ class TestCommandLinePlots:
         clock = {"t": 0.0}
         monkeypatch.setattr(cli.time, "monotonic", lambda: clock["t"])
         setup = _setup(n=10)
-        state = RunState.for_run(setup)
+        state = SeriesState.for_run(setup)
         args = argparse.Namespace(plot=False, save_plots=False, redraw_interval=1.0)
         plots = cli._Plots(args, setup, state, tmp_path)
         drawn = []
@@ -643,7 +643,7 @@ class TestCommandLinePlots:
         clock = {"t": 0.0}
         monkeypatch.setattr(cli.time, "monotonic", lambda: clock["t"])
         setup = _setup(n=4)
-        state = RunState.for_run(setup)
+        state = SeriesState.for_run(setup)
         plots = cli._Plots(argparse.Namespace(plot=False, save_plots=False,
                                               redraw_interval=1.0), setup, state, tmp_path)
         drawn = []
@@ -661,7 +661,7 @@ class TestCommandLinePlots:
             cli.main(["x.ini", "--redraw-interval", "-1"])
 
     def test_ratios_in_summary_without_plotting(self, tmp_path, patched):
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_ini(tmp_path)), "--output-dir", str(out)]) == 0
         run = _run_dir(out)
         assert not (run / "plots").exists()
@@ -675,7 +675,7 @@ class TestCommandLinePlots:
         def broken(self, state):
             raise RuntimeError("no display")
         monkeypatch.setattr(AnalysisCanvas, "update", broken)
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_ini(tmp_path)), "--save-plots",
                          "--output-dir", str(out)]) == 0
         long = pd.read_csv(_run_dir(out) / "results_long.csv")
@@ -693,15 +693,15 @@ class TestCommandLinePlots:
 
 from types import SimpleNamespace
 
-from plumeIR.exceptions import RunFolderError
+from plumeIR.exceptions import ResultsFolderError
 from plumeIR.output import FITS_NAME, read_fits, write_fits
-from plumeIR.plotting.inspector import Inspector
+from plumeIR.plotting.inspector import InspectOptions, Inspector
 from plumeIR.plotting.panels import target_name
 
 
 def _inspect_run(tmp_path: Path, patched) -> Path:
     """A finished synthetic run's folder (six spectra, parallel order)."""
-    out = tmp_path / "runs"
+    out = tmp_path / "results"
     assert cli.main([str(_ini(tmp_path, "*PLOT\nratios : HCl:SO2\nregression : odr")),
                      "--output-dir", str(out)]) == 0
     return _run_dir(out)
@@ -749,7 +749,7 @@ class TestStoredFits:
         assert not archive.fit(1, "FIT1").success
 
     def test_missing_file_names_the_problem(self, tmp_path):
-        with pytest.raises(RunFolderError, match="fits.npz"):
+        with pytest.raises(ResultsFolderError, match="fits.npz"):
             read_fits(tmp_path)
 
     @staticmethod
@@ -792,7 +792,7 @@ class TestRunStateCorrelation:
     """A ratio of two gases from one window uses their fit's error correlation."""
 
     def test_same_window_ratio(self):
-        from plumeIR.plotting.state import fit_correlation
+        from plumeIR.plotting.ratio_fit import fit_correlation
         from plumeIR.regression import york_fit
         w = FitWindowConfig(label="FIT0", wn_start=2400.0, wn_stop=2550.0, atm_gases=(),
                             plume_gases=("SO2", "HCl"), plume_aero=(), targets=("SO2", "HCl"),
@@ -803,7 +803,7 @@ class TestRunStateCorrelation:
                       ref_column=SO2_REF),
             Parameter("HCl", 1.0, True, (0.0, np.inf), ParameterKind.GAS_PLUME,
                       ref_column=HCL_REF)])
-        state = RunState(["SO2", "HCl"], ratios=[("HCl", "SO2")], regression="odr",
+        state = SeriesState(["SO2", "HCl"], ratios=[("HCl", "SO2")], regression="odr",
                          windows={"FIT0": w}, params={"FIT0": ps})
         rho = -0.6
         wn = np.linspace(2400.0, 2550.0, 40)
@@ -836,7 +836,7 @@ class TestRunStateFromRunDir:
 
     def test_matches_the_live_state(self, tmp_path, patched):
         run = _inspect_run(tmp_path, patched)
-        state = RunState.from_run_dir(run)
+        state = SeriesState.from_results_dir(run)
         live = _fed(_setup(n=6, plot=PlotConfig(ratios=(("HCl", "SO2"),),
                                                 regression="odr")),
                     order=(2, 0, 1, 3, 5, 4))
@@ -850,7 +850,7 @@ class TestRunStateFromRunDir:
         assert state.selected == 0 and state.can_select
 
     def test_select_shows_that_spectrum(self, tmp_path, patched):
-        state = RunState.from_run_dir(_inspect_run(tmp_path, patched))
+        state = SeriesState.from_results_dir(_inspect_run(tmp_path, patched))
         assert state.select(4) == 4
         expected = _item(4, 6)
         for fr in expected.fits:
@@ -863,7 +863,7 @@ class TestRunStateFromRunDir:
         assert state.select(99) == 5 and state.select(-3) == 0      # clipped
 
     def test_nearest_in_time(self, tmp_path, patched):
-        state = RunState.from_run_dir(_inspect_run(tmp_path, patched))
+        state = SeriesState.from_results_dir(_inspect_run(tmp_path, patched))
         t = state.times()
         assert state.nearest(t[3] + np.timedelta64(400, "ms")) == 3
         assert state.nearest(t[3] + np.timedelta64(600, "ms")) == 4
@@ -875,21 +875,21 @@ class TestRunStateFromRunDir:
     def test_old_folder_without_fits(self, tmp_path, patched):
         run = _inspect_run(tmp_path, patched)
         (run / FITS_NAME).unlink()
-        with pytest.raises(RunFolderError, match="before runs stored their fits"):
-            RunState.from_run_dir(run)
+        with pytest.raises(ResultsFolderError, match="before runs stored their fits"):
+            SeriesState.from_results_dir(run)
 
     def test_table_and_fits_disagree(self, tmp_path, patched):
         run = _inspect_run(tmp_path, patched)
         write_fits([_item(i, 6) for i in range(4)], run)
-        with pytest.raises(RunFolderError, match="same spectra"):
-            RunState.from_run_dir(run)
+        with pytest.raises(ResultsFolderError, match="same spectra"):
+            SeriesState.from_results_dir(run)
 
     def test_not_a_run_folder(self, tmp_path):
-        with pytest.raises(RunFolderError, match="config.ini is missing"):
-            RunState.from_run_dir(tmp_path)
+        with pytest.raises(ResultsFolderError, match="config.ini is missing"):
+            SeriesState.from_results_dir(tmp_path)
 
     def test_dual_target_is_labelled_plume(self):
-        state = RunState(["CO2", "SO2"], dual=["CO2"])
+        state = SeriesState(["CO2", "SO2"], dual=["CO2"])
         assert target_name(state, "CO2").endswith("(plume)")
         assert "(plume)" not in target_name(state, "SO2")
 
@@ -903,7 +903,7 @@ def test_canvas_leaves_out_the_path_window():
                            targets=(), polydeg=0, tracer="CH4")
     setup = replace(setup, windows={**setup.windows, "PATH": path},
                     params={**setup.params, "PATH": setup.params["FIT0"]})
-    state = RunState.for_run(setup)
+    state = SeriesState.for_run(setup)
     assert "PATH" in state.window_labels
     canvas = AnalysisCanvas(state, live=False)
     fits = [p.window for p in canvas.panels if isinstance(p, FitPanel)]
@@ -913,7 +913,7 @@ def test_canvas_leaves_out_the_path_window():
 class TestInspector:
 
     def test_steps_and_title(self, tmp_path, patched):
-        insp = Inspector.from_run_dir(_inspect_run(tmp_path, patched),
+        insp = Inspector.from_results_dir(_inspect_run(tmp_path, patched),
                                       interactive=False)
         assert isinstance(insp.canvas.fig, Figure)
         assert insp.canvas._title.get_text().startswith("Spectrum 1 of 6")
@@ -933,7 +933,7 @@ class TestInspector:
         assert insp.save(tmp_path / "inspect.png").is_file()
 
     def test_click_selects(self, tmp_path, patched):
-        insp = Inspector.from_run_dir(_inspect_run(tmp_path, patched),
+        insp = Inspector.from_results_dir(_inspect_run(tmp_path, patched),
                                       interactive=False)
         insp.canvas.fig.canvas.draw()
         ts = next(p for p in insp.canvas.panels if isinstance(p, TimeSeriesPanel))
@@ -950,7 +950,7 @@ class TestInspector:
     def test_cursor_marks_the_selected_time(self, tmp_path, patched):
         """A red dashed line above the series, moving with the selection."""
         import matplotlib.dates as mdates
-        insp = Inspector.from_run_dir(_inspect_run(tmp_path, patched),
+        insp = Inspector.from_results_dir(_inspect_run(tmp_path, patched),
                                       interactive=False)
         ts = next(p for p in insp.canvas.panels if isinstance(p, TimeSeriesPanel))
         insp.show(3)
@@ -975,6 +975,318 @@ class TestInspector:
     def test_needs_stored_fits(self):
         with pytest.raises(ValueError):
             Inspector(_fed(_setup(n=3)), interactive=False)
+
+
+class TestColorBy:
+    """Ratio points coloured by a quantity (``*PLOT color_by``, ``--color-by``)."""
+
+    def _state(self, color_by, solar: bool = False) -> SeriesState:
+        state = _fed(_setup())
+        if solar:
+            state.geometry = SolarGeometry(obs_height=0.5, atm_path=Path("/x.atm"))
+            state.quantities.geometry = "solar"
+            state.quantities.add_observations(pd.DataFrame(
+                {"sun_fraction_mir": np.arange(12) / 12}, index=state.spectrum_ids))
+        state.color_by = color_by
+        return state
+
+    def test_config_key(self, tmp_path):
+        raw = read_config(_ini(tmp_path, "*PLOT\nratios : HCl:SO2\ncolor_by : Time\n"))
+        assert build_from_raw(raw)["plot"].color_by == "Time"
+        raw = read_config(_ini(tmp_path, "*PLOT\nratios : HCl:SO2\ncolor_by : HCl\n"))
+        assert build_from_raw(raw)["plot"].color_by == "HCl"
+        raw = read_config(_ini(tmp_path, "*PLOT\nratios : HCl:SO2\ncolor_by : FIT0_fov\n"))
+        assert build_from_raw(raw)["plot"].color_by == "FIT0_fov"
+        raw = read_config(_ini(tmp_path, "*PLOT\nratios : HCl:SO2\ncolor_by : rainbow\n"))
+        with pytest.raises(ConfigError, match="color_by"):
+            build_from_raw(raw)
+        assert PlotConfig().color_by is None
+
+    def test_values(self):
+        assert self._state(None).point_colors() is None
+        assert self._state("species").point_colors() is None
+        plume = self._state("plume")
+        np.testing.assert_array_equal(plume.point_colors().values, plume.column("SO2")[0])
+        assert self._state("time").point_colors().rgba.shape == (12, 4)
+        sun = self._state("visible", solar=True).point_colors()
+        assert (sun.norm.vmin, sun.norm.vmax) == (0, 1)
+        assert np.isfinite(sun.values).all()
+
+    def test_a_target_by_name(self):
+        state = self._state("hcl")
+        assert state.color_by == "HCl"
+        colors = state.point_colors()
+        np.testing.assert_array_equal(colors.values, state.column("HCl")[0])
+        assert "HCl" in colors.label and colors.extend == "both"
+
+    def test_unknown_flag_stops_before_the_run(self, tmp_path, patched, caplog):
+        out = tmp_path / "r"
+        assert cli.main([str(_ini(tmp_path)), "--color-by", "N20", "--output-dir", str(out)]) == 1
+        assert "N20" in caplog.text and not out.exists()
+
+    def test_values_follow_input_order(self):
+        order = list(range(12))[::-1]
+        state = _fed(_setup(), order=order)
+        state.color_by = "plume"
+        np.testing.assert_allclose(state.point_colors().values, [_so2(i) for i in range(12)])
+
+    def test_sun_fraction_needs_solar(self, caplog):
+        state = self._state("visible")
+        assert state.color_by is None and "solar" in caplog.text
+        with pytest.raises(ConfigError, match="rainbow.*SO2, HCl"):
+            state.color_by = "rainbow"
+
+    def test_any_parameter(self):
+        state = self._state("fit1_POLY0")
+        assert state.color_by == "FIT1_poly0"
+        assert self._state("FIT0_R2").point_colors() is not None
+        with pytest.raises(ConfigError, match="FIT0_poly0, FIT1_poly0"):
+            state.color_by = "poly0"
+
+    @pytest.mark.parametrize("color_by", ["species", "time", "visible", "plume", "HCl",
+                                          "FIT0_R2", "SO2.err"])
+    def test_panel_and_saved_figures_draw(self, tmp_path, color_by):
+        state = self._state(color_by, solar=True)
+        fig = Figure()
+        panel = RatioPanel(fig.add_subplot(), ("HCl", "SO2"))
+        panel.update(state)
+        colors = state.point_colors()
+        drawn = [c.get_facecolor() for c in panel.ax.collections
+                 if len(c.get_facecolor()) and hasattr(c, "get_sizes")]
+        if colors is not None:
+            np.testing.assert_allclose(
+                np.vstack(drawn)[:, :3], colors.rgba[:, :3])
+        paths = save_final_figures(state, tmp_path)
+        assert all(p.stat().st_size for p in paths)
+
+    def test_canvas_has_one_color_bar_following_the_series(self):
+        setup = _setup()
+        state = SeriesState.for_run(setup)
+        state.color_by = "plume"
+        canvas = AnalysisCanvas(state, window_titles(setup.windows))
+        n = len(canvas.fig.axes)
+        for i in range(12):
+            state.add(_item(i, 12))
+            canvas.update(state)
+        assert len(canvas.fig.axes) == n + 1
+        norm = state.point_colors().norm
+        assert canvas._colorbar.mappable.get_clim() == (norm.vmin, norm.vmax)
+
+    def test_flag_overrides_the_config(self, tmp_path, patched):
+        run = _inspect_run(tmp_path, patched)
+        assert Inspector.from_results_dir(run, False).state.color_by is None
+        for flag, want in (("time", "time"), ("none", None)):
+            ins = Inspector.from_results_dir(run, False, InspectOptions(color_by=flag))
+            assert ins.state.color_by == want
+
+    def test_inspector_steps_through_colours(self, tmp_path, patched):
+        run = _inspect_run(tmp_path, patched)
+        ins = Inspector.from_results_dir(run, False, InspectOptions(color_by="SO2.err"))
+        fig = ins.canvas.fig
+        n = len(fig.axes)                                  # with the colour bar
+        seen = [ins.cycle_color() for _ in range(20)]
+        assert {None, "time", "SO2", "HCl", "SO2.err"} <= set(seen)   # the given one too
+        assert len(set(seen)) < 20                          # and round again
+        for choice in (None, "species", "HCl", None, "time"):
+            ins.state.color_by = choice
+            ins.canvas.update(ins.state)
+            assert len(fig.axes) == n - (choice in (None, "species"))
+            assert len(fig.legends) == 1
+        for key, back in (("c", False), ("C", True)):       # C undoes c
+            ins._on_key(SimpleNamespace(key=key, canvas=fig.canvas))
+            assert (ins.state.color_by == "time") is back
+
+    def test_plot_canvas_redraws_a_finished_series(self, tmp_path, patched):
+        run, out = _inspect_run(tmp_path, patched), tmp_path / "figures"
+        assert cli.main(["plot", str(run), "canvas", "--output-dir", str(out), "--regression",
+                         "theil", "--color-by", "time"]) == 0
+        assert sorted(p.name for p in out.iterdir()) == [
+            "canvas.png", "fit_FIT0.png", "fit_FIT1.png", "ratio_HCl_SO2.png", "timeseries.png"]
+        assert not (run / "plots").exists()
+        assert cli.main(["plot", str(run), "canvas", "--color-by", "rainbow"]) == 1
+        assert cli.main(["plot", str(run), "canvas", "--regression", "none"]) == 1
+
+    def test_deselected_state_highlights_nothing(self, tmp_path, patched):
+        state = SeriesState.from_results_dir(_inspect_run(tmp_path, patched))
+        kind = state.spec_type
+        state.select(5)
+        state.deselect()
+        assert state.selected is None and state.spec_type == kind
+        assert state.latest_id == state.spectrum_ids[5] and state.latest_fits
+
+    def test_key_turns_grey_with_the_points(self):
+        state = self._state(None)
+        canvas = AnalysisCanvas(state)
+        canvas.update(state)
+        before = [h.get_color() for h in canvas._key.legend_handles]
+        state.color_by = "time"
+        canvas.update(state)
+        assert [h.get_color() for h in canvas._key.legend_handles] != before
+
+    def test_unmeasured_colour_of_a_finished_series_is_no_error(self, caplog):
+        state = _fed(_setup())
+        rows = ResultsTable.from_fits(
+            [f for i in range(4) for f in _item(i, 4).fits], _setup().windows, _setup().params)
+        state = SeriesState.from_table(rows, PlotConfig(color_by="reg_lag_mid"))
+        assert state.color_by is None and "reg_lag_mid" in caplog.text
+
+
+class TestInspectOptions:
+    """What the inspector shows: ratios, series, filter, regression."""
+
+    WHERE = ("SO2<1.3e18",)        # hides 1 and 2 of the six
+
+    def _open(self, tmp_path, patched, **kw) -> Inspector:
+        return Inspector.from_results_dir(_inspect_run(tmp_path, patched), False,
+                                          InspectOptions(**kw))
+
+    def _key(self, ins, key):
+        ins._on_key(SimpleNamespace(key=key, canvas=ins.canvas.fig.canvas))
+
+    def test_moves_among_the_kept(self, tmp_path, patched):
+        ins = self._open(tmp_path, patched, where=self.WHERE)
+        assert ins.state.kept.tolist() == [True, False, False, True, True, True]
+        assert "(4 shown)" in ins.canvas._title.get_text()
+        assert ins.step(1) == 3 and ins.step(10) == 5 and ins.step(-3) == 0
+        self._key(ins, "end")
+        assert ins.state.selected == 5
+        self._key(ins, "home")
+        assert ins.state.selected == 0
+        assert ins.state.nearest(ins.state.times()[1]) == 0
+
+    def test_filter_key(self, tmp_path, patched, caplog):
+        ins = self._open(tmp_path, patched, where=self.WHERE)
+        self._key(ins, "f")
+        assert ins.state.kept is None and ins.step(2) == 2
+        self._key(ins, "f")
+        assert ins.state.kept is not None and ins.state.selected == 3      # the nearest
+
+    def test_filter_key_without_a_filter(self, tmp_path, patched, caplog):
+        ins = self._open(tmp_path, patched)
+        with caplog.at_level("INFO"):
+            assert ins.toggle_filter() is False
+        assert "--where" in caplog.text
+
+    def test_hidden_spectra_do_not_count(self, tmp_path, patched):
+        ins = self._open(tmp_path, patched, where=self.WHERE)
+        state, pair = ins.state, ins.state.ratios[0]
+        x = state.ratio_points(pair)[0]
+        assert state.ratio_fit(pair).n == 4
+        rp = next(p for p in ins.canvas.panels if isinstance(p, RatioPanel))
+        assert rp.ax.get_xlim()[1] < x[1]                     # faint, and off the axis
+        assert rp._line.get_xdata()[1] == x[3]
+        rp_y = state.ratio_points(pair)[1]
+        assert ins.spectrum_at(rp.ax, x[1], rp_y[1]) != 1
+        assert RatioPanel.scope(state, False).endswith("4 of 6 spectra: SO2 < 1.3e+18")
+        ts = next(p for p in ins.canvas.panels if isinstance(p, TimeSeriesPanel))
+        y = ts._lines["SO2"].get_ydata()
+        assert np.flatnonzero(np.isnan(y)).tolist() == [1, 2] and np.nanmin(y) == 0 and np.nanmax(y) == 1
+        ins.toggle_filter()
+        assert state.ratio_fit(pair).n == 6
+        assert np.isfinite(ts._lines["SO2"].get_ydata()).all()
+
+    def test_colour_scale_is_the_kept_ones(self, tmp_path, patched):
+        ins = self._open(tmp_path, patched, where=self.WHERE, color_by="SO2")
+        assert ins.state.point_colors().norm.vmax < 1.3e18
+
+    def test_any_ratio_and_series(self, tmp_path, patched):
+        ins = self._open(tmp_path, patched, ratios=("so2:hcl", "FIT0_R2:FIT1_poly0"),
+                         series=("HCl", "poly0"))
+        state = ins.state
+        assert state.ratios == [("SO2", "HCl"), ("FIT0_R2", "FIT1_poly0")]
+        assert state.series == ["HCl", "FIT0_poly0", "FIT1_poly0"]
+        x, y, _, sy = state.ratio_points(state.ratios[0])
+        np.testing.assert_allclose(y, state.quantity("SO2").values)
+        assert np.isnan(state.ratio_points(state.ratios[1])[3]).all()     # R2: no error
+        titles = [p.ax.get_title(loc="left") for p in ins.canvas.panels
+                  if isinstance(p, RatioPanel)]
+        assert "SO" in titles[0] and titles[1].startswith("Slope")
+        ts = next(p for p in ins.canvas.panels if isinstance(p, TimeSeriesPanel))
+        assert ts.ax.get_ylabel() == "Scaled to its range"
+        assert len({str(l.get_color()) for l in ts._lines.values()}) == 3
+
+    def test_window_column_is_the_target(self, tmp_path, patched):
+        state = SeriesState.from_results_dir(_inspect_run(tmp_path, patched))
+        before = state.ratio_fit(("HCl", "SO2"))
+        state.set_ratios([("FIT1_HCl", "FIT0_SO2")])
+        assert state.ratio_fit(state.ratios[0]).slope == pytest.approx(before.slope)
+
+    @pytest.mark.parametrize("pair", ["SO2:SO2", "time:SO2", "SO2:N20", "SO2"])
+    def test_bad_ratios(self, tmp_path, patched, pair):
+        with pytest.raises(QuantityError):
+            self._open(tmp_path, patched, ratios=(pair,))
+
+    def test_regression_key(self, tmp_path, patched):
+        ins = self._open(tmp_path, patched, regression="siegel")
+        pair = ins.state.ratios[0]
+        seen = []
+        for _ in range(3):
+            assert ins.state.ratio_fit(pair).method == ins.state.regression
+            seen.append(ins.state.regression)
+            self._key(ins, "r")
+        assert seen == ["siegel", "theil", "odr"] and ins.state.regression == "siegel"
+
+    def test_values_key(self, tmp_path, patched, caplog):
+        ins = self._open(tmp_path, patched)
+        ins.show(3)
+        with caplog.at_level("INFO"):
+            caplog.clear()
+            self._key(ins, "i")
+        assert "Spectrum 4 of 6" in caplog.text
+        assert f"{_so2(3):.5g}" in caplog.text and "molec cm-2" in caplog.text
+
+    def test_series_colours_differ_from_the_species(self):
+        from matplotlib.colors import to_rgb
+        panel = TimeSeriesPanel(Figure().add_subplot(), ["SO2", "FIT0_fov", "XN2O", "FIT0_R2"])
+        rgb = [np.array(to_rgb(l.get_color())) for l in panel._lines.values()]
+        for i, a in enumerate(rgb):
+            assert all(np.linalg.norm(a - b) > 0.1 for b in rgb[:i])
+
+    def test_gaps_break_the_series(self):
+        state = _fed(_setup())
+        state._ids = [s.replace("T10:", "T12:") if i >= 6 else s
+                      for i, s in enumerate(state._ids)]
+        ax = Figure().add_subplot()
+        panel = TimeSeriesPanel(ax, live=False)
+        panel.update(state)
+        y = panel._lines["SO2"].get_ydata()
+        assert len(y) == 13 and np.flatnonzero(np.isnan(y)).tolist() == [6]
+
+    def test_power_of_ten_goes_into_the_label(self):
+        from plumeIR.plotting.panels import _power_of_ten, _with_power
+        assert _power_of_ten(np.array([2.5e4, np.nan])) == 4
+        assert _power_of_ten(np.array([50.0])) == _power_of_ten(np.array([0.0])) == 0
+        assert _with_power("Single beam [a.u.]", 4) == "Single beam [$10^{4}$ a.u.]"
+        assert _with_power("Spectrum", -5) == "Spectrum [$10^{-5}$]"
+
+    def test_flags_reach_the_inspector(self, tmp_path, patched, monkeypatch):
+        seen = []
+        monkeypatch.setattr(cli, "inspect", lambda d, options=None: seen.append(options) or 0)
+        assert cli.main([str(_inspect_run(tmp_path, patched)), "--inspect", "--ratios", "HCl:SO2",
+                         "--series", "SO2", "HCl", "--regression", "york", "--where", "SO2>1",
+                         "--from", "10:00"]) == 0
+        assert seen == [InspectOptions(ratios=("HCl:SO2",), series=("SO2", "HCl"),
+                                       regression="odr", where=("SO2>1",), start="10:00")]
+
+    def test_flags_need_the_inspector(self, tmp_path, capsys):
+        with pytest.raises(SystemExit):
+            cli.main([str(_ini(tmp_path)), "--where", "SO2>1"])
+        assert "--inspect" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flag, value", [("--ratios", "N20:SO2"), ("--series", "N20"),
+                                             ("--where", "N20>1"), ("--where", "SO2")])
+    def test_bad_names_stop_before_the_run(self, tmp_path, patched, caplog, flag, value):
+        out = tmp_path / "r"
+        assert cli.main([str(_ini(tmp_path)), "--inspect", "--output-dir", str(out),
+                         flag, value]) == 1
+        assert f"{flag}: " in caplog.text and not out.exists()
+
+    def test_plot_canvas_takes_the_filter(self, tmp_path, patched):
+        run, out = _inspect_run(tmp_path, patched), tmp_path / "figures"
+        assert cli.main(["plot", str(run), "canvas", "--output-dir", str(out), "--where",
+                         self.WHERE[0], "--from", "10:00:03"]) == 0
+        assert (out / "canvas.png").is_file()
+        assert cli.main(["plot", str(run), "canvas", "--where", "SO2>1e99"]) == 1
 
 
 class TestCommandLineInspect:
@@ -1006,12 +1318,12 @@ class TestCommandLineInspect:
 
     def test_config_runs_then_inspects(self, tmp_path, patched, monkeypatch):
         seen = []
-        monkeypatch.setattr(cli, "inspect", lambda run_dir: seen.append(run_dir) or 0)
-        out = tmp_path / "runs"
+        monkeypatch.setattr(cli, "inspect", lambda results_dir, options=None: seen.append(results_dir) or 0)
+        out = tmp_path / "results"
         assert cli.main([str(_ini(tmp_path)), "--inspect", "--output-dir", str(out)]) == 0
         assert seen == [_run_dir(out)]
         assert (seen[0] / FITS_NAME).is_file()
 
     def test_no_inspect_without_flag(self, tmp_path, patched, monkeypatch):
-        monkeypatch.setattr(cli, "inspect", lambda run_dir: pytest.fail("inspected"))
+        monkeypatch.setattr(cli, "inspect", lambda results_dir, options=None: pytest.fail("inspected"))
         assert cli.main([str(_ini(tmp_path)), "--output-dir", str(tmp_path / "r")]) == 0

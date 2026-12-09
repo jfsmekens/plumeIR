@@ -53,7 +53,7 @@ from plumeIR.standards import (
     ATM_TEMP_RANGE, PLUME_TEMP_RANGE, DEFAULT_PLUME_TEMP_STEP, H2O_VMR_NODES, H2O_SC_NODES,
     plume_temp_nodes_for,
     AERO_R0_NODES, H2SO4_R0_NODES, H2SO4_WT_NODES,
-    EMISSION_DISTAL_GASES, DISTAL_GAS_SC_BOUNDS,
+    EMISSION_DISTAL_GASES, DISTAL_GAS_SC_BOUNDS, SOLAR_STRENGTH_BOUNDS,
 )
 from plumeIR.units import vmr_to_scd
 
@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 # Top-level entry point
 # =============================================================================
 
-def _resolve_plume_temp(geometry):
+def resolve_plume_temp(geometry, profile_built: bool = False):
     """
     Fill an unset ``EmissionGeometry.plume_temp`` from the atmosphere profile.
 
@@ -77,8 +77,16 @@ def _resolve_plume_temp(geometry):
     A profile that cannot be read is left unresolved rather than raised on:
     ``build_emission_reference`` resolves it again from the atmosphere it loads
     anyway, and that is the authoritative path.
+
+    With ``*GEOMETRY sounding`` set the profile is not yet built when the
+    config is, so this waits: :func:`plumeIR.pipeline.prepare_run` calls it
+    again with ``profile_built=True``.
     """
     if not isinstance(geometry, EmissionGeometry) or geometry.plume_temp is not None:
+        return geometry
+    if getattr(geometry, "sounding", None) is not None and not profile_built:
+        # The profile is built in prepare_run (it may need the spectra's
+        # times), which resolves plume_temp from it then.
         return geometry
 
     try:
@@ -172,7 +180,7 @@ def build_from_raw(raw: dict, base_dir: str | Path | None = None) -> dict:
 
     data     = build_data_config(raw.get("DATA", {}))
     model    = build_model(raw["MODEL"])
-    geometry = _resolve_plume_temp(build_geometry(raw["GEOMETRY"]))
+    geometry = resolve_plume_temp(build_geometry(raw["GEOMETRY"]))
     gtype    = _geometry_type(raw["GEOMETRY"])
     retrieval = build_retrieval(raw["RETRIEVAL"], gtype)
     preprocess = build_preprocess(raw.get("PREPROCESS", {}), gtype)
@@ -191,6 +199,18 @@ def build_from_raw(raw: dict, base_dir: str | Path | None = None) -> dict:
         )
     params = _apply_sigma_priors(params, retrieval.sigma_prior)
 
+    plot = build_plot(raw.get("PLOT", {}))
+    if plot.color_by is not None:
+        # Here, not in the validator: the names come from the parameters.
+        from plumeIR.quantities import QuantityError, QuantityTable
+        labels = [w.label for w in windows]
+        names = QuantityTable.for_windows(dict(zip(labels, windows)), dict(zip(labels, params)),
+                                          geometry)
+        try:
+            names.canonical(plot.color_by)
+        except QuantityError as exc:
+            raise ConfigError(f"PLOT.color_by: {exc}") from exc
+
     logger.info(
         "Config loaded: geometry=%s, method=%s, %d active window(s)",
         gtype.name, retrieval.retrieval_method, len(windows),
@@ -204,7 +224,7 @@ def build_from_raw(raw: dict, base_dir: str | Path | None = None) -> dict:
         "retrieval": retrieval,
         "windows":   windows,
         "params":    params,
-        "plot":      build_plot(raw.get("PLOT", {})),
+        "plot":      plot,
     }
 
 
@@ -270,7 +290,10 @@ def _flags(value: object) -> bool | tuple[str, ...] | None:
 
 def aerosol_switch(window_value: object, retrieval_value: object, species: str) -> bool:
     """
-    Whether a size or composition fit is on for one aerosol of a window.
+    Whether a flags switch is on for one species of a window.
+
+    Used for the aerosol size and composition fits (``fit_r0``, ``fit_wt``)
+    and the ambient part of a dual gas (``fit_dual_atm``).
 
     The window's value wins over ``*RETRIEVAL``'s when set; True / False
     switch every aerosol, a list only those named (2026-11-17, developer:
@@ -407,7 +430,10 @@ def build_retrieval(raw: dict, geometry_type: GeometryType) -> Retrieval:
         max_opd_explicit   = raw.get("max_opd")   is not None,
         apod_type_explicit = raw.get("apod_type") is not None,
         sigma_prior        = sigma_prior,
-        **_section_kwargs("RETRIEVAL", raw, Retrieval),
+        # Per-geometry defaults (fit_dual_atm: layer True, solar False).
+        **_section_kwargs("RETRIEVAL", raw, Retrieval,
+                          {GeometryType.LAYER: "layer", GeometryType.EMISSION: "emission",
+                           GeometryType.SOLAR: "solar"}[geometry_type]),
     )
 
 
@@ -436,11 +462,14 @@ def build_fit_window(raw: dict) -> FitWindowConfig:
         model_plume_emission = raw.get("model_plume_emission"),
         fit_r0             = _flags(raw.get("fit_r0")),
         fit_wt             = _flags(raw.get("fit_wt")),
+        fit_dual_atm       = _flags(raw.get("fit_dual_atm")),
         continuum_gases    = _to_tuple(raw.get("continuum")),
         plume_temp_from    = (str(raw["plume_temp_from"])
                               if raw.get("plume_temp_from") is not None else None),
         atm_temp_from      = (str(raw["atm_temp_from"])
                               if raw.get("atm_temp_from") is not None else None),
+        shift_from         = (str(raw["shift_from"])
+                              if raw.get("shift_from") is not None else None),
         tracer             = (str(raw["tracer"]).upper()
                               if raw.get("tracer") is not None else None),
     )
@@ -667,14 +696,21 @@ def build_parameter_set(
     # zero Jacobian columns, reporting the prior as if it were retrieved.
     # ------------------------------------------------------------------
     if not isinstance(geometry, EmissionGeometry):
+        solar = isinstance(geometry, SolarGeometry)
         for species in window.atm_gases:
             # A dual gas (also a plume gas, 14b) is named {GAS}_atm here; its
             # reference column is the same ambient one, from the gas's defaults.
-            params.append(replace(_make_gas_param(
+            # Solar has no 2-D (T, VMR) table: its continuum term lives in the
+            # slant table, so the VMR-grid bounds do not apply.
+            param = replace(_make_gas_param(
                 species, kind=ParameterKind.GAS_ATM, init_scaling=1.0,
                 temp=atm_temp, pres=atm_pres, pathlength=atm_path, sp_fn=_sp,
-                continuum=window.uses_2d(species, plume=False),
-            ), name=window.atm_name(species)))
+                continuum=window.uses_2d(species, plume=False) and not solar,
+            ), name=window.atm_name(species))
+            if species in window.dual_gases and not aerosol_switch(
+                    window.fit_dual_atm, retrieval.fit_dual_atm, species):
+                param = replace(param, vary=False)      # held at the a priori
+            params.append(param)
 
     # ------------------------------------------------------------------
     # 3. Plume gases  (scaling factor around 0.01; plume thickness only)
@@ -973,22 +1009,36 @@ def build_parameter_set(
                 kind   = ParameterKind.TEMPERATURE,
             ))
         # Proximal / distal layer temperature offsets (applied analytically
-        # to each layer's effective emission temperature T_eff)
-        if geometry.fit_dt_prox:
-            params.append(Parameter(
-                name   = "dt_prox",
-                value  = geometry.dt_prox,
-                vary   = True,
-                bounds = (_td("dt_prox")["min"], _td("dt_prox")["max"]),
-                kind   = ParameterKind.TEMPERATURE,
-            ))
-        if geometry.fit_dt_dist:
-            params.append(Parameter(
-                name   = "dt_dist",
-                value  = geometry.dt_dist,
-                vary   = True,
-                bounds = (_td("dt_dist")["min"], _td("dt_dist")["max"]),
-                kind   = ParameterKind.TEMPERATURE,
-            ))
+        # to each layer's effective emission temperature T_eff).  Always in the
+        # set, held when not fitted: the forward reads a missing offset as 0,
+        # so a configured value with fit_dt_* False was silently ignored
+        # before 2026-12-01.  dt_prox_from holds dt_prox per spectrum (the
+        # value is set in retrieval.run), so it is never varied with it.
+        params.append(Parameter(
+            name   = "dt_prox",
+            value  = geometry.dt_prox,
+            vary   = bool(geometry.fit_dt_prox) and geometry.dt_prox_from is None,
+            bounds = (_td("dt_prox")["min"], _td("dt_prox")["max"]),
+            kind   = ParameterKind.TEMPERATURE,
+        ))
+        params.append(Parameter(
+            name   = "dt_dist",
+            value  = geometry.dt_dist,
+            vary   = bool(geometry.fit_dt_dist),
+            bounds = (_td("dt_dist")["min"], _td("dt_dist")["max"]),
+            kind   = ParameterKind.TEMPERATURE,
+        ))
+
+    # Solar line strength: an exponent on the solar line spectrum, i.e. a
+    # scaling of its optical depth.  The solar
+    # spectrum is always on; fitted by default, from solar_strength.
+    if isinstance(geometry, SolarGeometry):
+        params.append(Parameter(
+            name   = "solar_strength",
+            value  = float(geometry.solar_strength),
+            vary   = bool(geometry.fit_solar_strength),
+            bounds = SOLAR_STRENGTH_BOUNDS,
+            kind   = ParameterKind.SPECTRAL,
+        ))
 
     return ParameterSet(params)

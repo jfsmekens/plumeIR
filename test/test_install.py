@@ -80,7 +80,7 @@ class TestRFMCheck:
 
     def test_cli_fails_before_creating_a_run_folder(self, tmp_path, rfm_env, caplog):
         rfm_env(tmp_path / "nowhere")
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         with caplog.at_level(logging.ERROR, logger="plumeIR"):
             assert cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(out)]) == 1
         assert not out.exists() or not any(out.iterdir())
@@ -98,7 +98,7 @@ class TestProvenance:
         assert all(v and v != "not installed" for v in versions.values())
 
     def test_summary_lists_them(self, tmp_path, patched_cli):
-        out = tmp_path / "runs"
+        out = tmp_path / "results"
         assert cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(out)]) == 0
         summary = next(out.iterdir()).joinpath("summary.txt").read_text()
         for name in RECORDED:

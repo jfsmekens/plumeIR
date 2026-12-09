@@ -5,7 +5,7 @@ Replicates the look of v2's ``makeAnalysisCanvas`` / ``updateAnalysisCanvas``
 (``plumeIR_v2_archive/plotting.py``, lines 40 and 216) — three bands, redrawn
 after every spectrum: the fits (one column per window, residual beneath), the
 target time series, and one panel per ratio — but not their structure: the
-numbers live in a :class:`~plumeIR.plotting.state.RunState`, the drawing in
+numbers live in a :class:`~plumeIR.plotting.state.SeriesState`, the drawing in
 the panels (``plotting/panels.py``), and this module only arranges them and
 owns the figure.  A GUI arranges the same panels its own way.
 
@@ -29,10 +29,11 @@ from matplotlib.figure import Figure
 from plumeIR._style import ANNOTATION_SIZE, style_context
 from plumeIR.config.keys import PATH_SECTION
 from plumeIR.config.objects import EmissionGeometry
-from plumeIR.plotting.panels import (
-    FitPanel, RatioPanel, TimeSeriesPanel, pretty,
-)
-from plumeIR.plotting.state import RunState
+from plumeIR.plotting.coloring import add_colorbar
+from plumeIR.labels import pretty
+from plumeIR.plotting.panels import FitPanel, RatioPanel, TimeSeriesPanel
+from plumeIR.plotting.quantity_plots import default_series, series_figure
+from plumeIR.plotting.state import SeriesState
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +64,12 @@ def continuum_label(geometry) -> str:
     return "Background polynomial"
 
 
-def _ratio_key(state: RunState) -> dict[str, bool]:
+def _ratio_key(state: SeriesState) -> dict[str, bool]:
     """Which optional entries the ratio key needs: intercept and ambient."""
     bgs = [state.ratio_background(pair) for pair in state.ratios]
     return {"intercept": any(not np.isfinite(x) for x, _ in bgs),
-            "ambient": any(np.isfinite(x) or np.isfinite(y) for x, y in bgs)}
+            "ambient": any(np.isfinite(x) or np.isfinite(y) for x, y in bgs),
+            "colored": state.color_by is not None}
 
 
 def _figsize(n_fits: int, n_ratios: int) -> tuple[float, float]:
@@ -90,7 +92,7 @@ class AnalysisCanvas:
 
     Parameters
     ----------
-    state : RunState
+    state : SeriesState
         Supplies the windows, targets and ratios to lay out.
     titles : dict or None
         Fit-panel title per window label (:func:`window_titles`).
@@ -101,10 +103,10 @@ class AnalysisCanvas:
         for saving only.
     live : bool
         Panels in their live form (latest ``scroll`` regressed and
-        highlighted) or their whole-run form.
+        highlighted) or their whole-series form.
     """
 
-    def __init__(self, state: RunState, titles: dict | None = None,
+    def __init__(self, state: SeriesState, titles: dict | None = None,
                  label: str = "", interactive: bool = False,
                  live: bool = True) -> None:
         self.interactive = interactive
@@ -130,11 +132,13 @@ class AnalysisCanvas:
 
             # Bands top to bottom: fits, time series, ratios (v2's 5:2:3, ratios
             # a little taller for their two-line titles).
-            # A finished run loaded from its table has no fits.
+            # A finished series loaded from its table has no fits.
             bands = ([5] if n_fits else []) + [2] + ([3.5] if n_ratios else [])
             gs = self.fig.add_gridspec(len(bands), 1, height_ratios=bands)
             row = iter(range(len(bands)))
             self.panels: list = []
+            self._colorbar = None       # of the ratios, once a spectrum has arrived
+            self._has_fits = bool(n_fits)
             if n_fits:
                 gs_fit = gs[next(row)].subgridspec(2, n_fits, height_ratios=[4, 1])
                 for i, w in enumerate(windows):
@@ -142,7 +146,7 @@ class AnalysisCanvas:
                     ax_res = self.fig.add_subplot(gs_fit[1, i], sharex=ax)
                     self.panels.append(FitPanel(ax, ax_res, w, titles.get(w)))
             self.panels.append(TimeSeriesPanel(self.fig.add_subplot(gs[next(row)]),
-                                               state.targets, live=live))
+                                               state.series, live=live))
             if n_ratios:
                 gs_ratio = gs[next(row)].subgridspec(1, n_ratios)
                 for i, pair in enumerate(state.ratios):
@@ -151,19 +155,8 @@ class AnalysisCanvas:
 
             # One key for every plot, below the figure (the developer's choice,
             # 2026-11-10): no legend inside a plot.
-            handles, labels = [], []
-            if n_fits:
-                h, l = FitPanel.legend_handles(continuum_label(state.geometry))
-                handles += h; labels += l
-            if n_ratios:
-                h, l = RatioPanel.legend_handles(**_ratio_key(state), live=live,
-                                                 selected=state.can_select)
-                handles += h; labels += l
             self._key = None
-            if handles:
-                self._key = self.fig.legend(handles, labels, loc="outside lower center",
-                                            ncol=min(len(handles), 9), frameon=False,
-                                            title_fontsize=ANNOTATION_SIZE + 2)
+            self._draw_key(state)
             self._title = self.fig.suptitle("Waiting for spectrum...",
                                             fontweight="bold")
             if label:
@@ -172,22 +165,45 @@ class AnalysisCanvas:
         if interactive:
             plt.show(block=False)
 
+    def _draw_key(self, state: SeriesState) -> None:
+        """The key below the figure (replacing the one there is)."""
+        handles, labels = [], []
+        if self._has_fits:
+            h, l = FitPanel.legend_handles(continuum_label(state.geometry))
+            handles += h; labels += l
+        if state.ratios:
+            h, l = RatioPanel.legend_handles(**_ratio_key(state), live=self.live,
+                                             selected=state.can_select)
+            handles += h; labels += l
+        if self._key is not None:
+            self._key.remove()
+            self._key = None
+        if handles:
+            self._key = self.fig.legend(handles, labels, loc="outside lower center",
+                                        ncol=min(len(handles), 9), frameon=False,
+                                        title_fontsize=ANNOTATION_SIZE + 2)
+        self._key_colored = state.color_by is not None
+
     def _on_close(self, _event) -> None:
         self.closed = True
         logger.info("Plot window closed; the run continues")
 
-    def update(self, state: RunState) -> None:
+    def update(self, state: SeriesState) -> None:
         """Move every panel to ``state`` and redraw (the window, if live)."""
         with style_context():
             for panel in self.panels:
                 panel.update(state)
+            self._update_colorbar(state)
+            if self._key_colored != (state.color_by is not None):
+                self._draw_key(state)
             if self._key is not None and state.ratios:
                 self._key.set_title(RatioPanel.scope(state, self.live))
             n = state.n_spectra or state.n_received
             if not state.n_received:
                 text = "Waiting for spectrum..."
             elif state.selected is not None:
-                text = f"Spectrum {state.selected + 1} of {n}: {state.latest_id}"
+                some = "" if state.kept is None else f" ({int(state.kept.sum())} shown)"
+                text = f"Spectrum {state.selected + 1} of {n}{some}: {state.latest_id}"
             elif self.live:
                 text = f"Spectrum {state.n_received} of {n}: {state.latest_id}"
             else:
@@ -196,6 +212,23 @@ class AnalysisCanvas:
             if self.interactive and not self.closed:
                 self.fig.canvas.draw_idle()
                 self.fig.canvas.flush_events()
+
+    def _update_colorbar(self, state: SeriesState) -> None:
+        """One colour bar for the ratio panels, following the series and ``color_by``."""
+        colors = state.point_colors()
+        axes = [p.ax for p in self.panels if isinstance(p, RatioPanel)]
+        # Its label says what it shows: another quantity needs another bar.
+        if self._colorbar is not None and (
+                colors is None or self._colorbar.ax.get_ylabel() != colors.label):
+            self._colorbar.remove()
+            self._colorbar = None
+        if colors is None or not axes:
+            return
+        if self._colorbar is None:
+            self._colorbar = add_colorbar(self.fig, axes, colors.norm, colors.label,
+                                          colors.is_time, extend=colors.extend)
+        else:
+            self._colorbar.mappable.set_clim(colors.norm.vmin, colors.norm.vmax)
 
     def save(self, path: Path, dpi: int | None = None) -> Path:
         """Write the canvas as it stands to ``path``."""
@@ -217,18 +250,18 @@ class AnalysisCanvas:
         self.closed = True
 
 
-def save_final_figures(state: RunState, out_dir: Path,
+def save_final_figures(state: SeriesState, out_dir: Path,
                        titles: dict | None = None, label: str = "") -> list[Path]:
     """
-    Write a run's final figures: the whole-run canvas and one per panel.
+    Write the final figures of a series: the whole-series canvas and one per panel.
 
-    Every spectrum is shown and regressed (the panels' whole-run form).  Works
-    the same for a live run's state and for a finished run loaded with
-    :meth:`RunState.from_table`, which has no spectra, so no fit figures.
+    Every spectrum is shown and regressed (the panels' whole-series form).  Works
+    the same for a live run's state and for a finished series loaded with
+    :meth:`SeriesState.from_table`, which has no spectra, so no fit figures.
 
     Parameters
     ----------
-    state : RunState
+    state : SeriesState
     out_dir : Path
         Created if missing.
     titles : dict or None
@@ -268,19 +301,26 @@ def save_final_figures(state: RunState, out_dir: Path,
             written.append(out_dir / f"fit_{w}.png")
             fig.savefig(written[-1])
 
-        fig = Figure(figsize=(10.0, 4.2), layout="constrained")
-        TimeSeriesPanel(fig.add_subplot(), state.targets, live=False).update(state)
-        written.append(out_dir / "timeseries.png")
-        fig.savefig(written[-1])
+        if default_series(state.quantities, state.spectrum_ids):
+            fig, _ = series_figure(
+                state.quantities, state.spectrum_ids, keep=state.kept,
+                note="" if state.kept is None else state.selection.describe())
+            written.append(out_dir / "timeseries.png")
+            fig.savefig(written[-1])
 
         for pair in state.ratios:
             fig = Figure(figsize=(6.4, 4.4), layout="constrained")
-            RatioPanel(fig.add_subplot(), pair, live=False).update(state)
+            ax = fig.add_subplot()
+            RatioPanel(ax, pair, live=False).update(state)
+            colors = state.point_colors()
+            if colors is not None:
+                add_colorbar(fig, ax, colors.norm, colors.label, colors.is_time,
+                             extend=colors.extend)
             x_bg, y_bg = state.ratio_background(pair)
             fig.legend(*RatioPanel.legend_handles(
                            intercept=not np.isfinite(x_bg),
                            ambient=bool(np.isfinite(x_bg) or np.isfinite(y_bg)),
-                           live=False),
+                           live=False, colored=state.color_by is not None),
                        loc="outside lower center", ncol=4, frameon=False,
                        title=RatioPanel.scope(state, live=False))
             written.append(out_dir / f"ratio_{pair[0]}_{pair[1]}.png")

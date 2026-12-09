@@ -3,34 +3,41 @@ The plumeIR command line: ``python -m plumeIR CONFIG`` or ``plumeIR CONFIG``.
 
     plumeIR CONFIG [--parallel] [--workers N] [--output-dir DIR] [--recompute]
                    [--plot] [--save-plots] [--redraw-interval SECONDS] [--inspect]
-                   [--analyse]
-    plumeIR RUN_FOLDER [--analyse] [--inspect]
-    plumeIR analyse RUN_FOLDER [RUN_FOLDER ...] [options]   (plumeIR.analysis.cli)
+                   [--analyse [--view]] [--color-by NAME]
+    plumeIR RESULTS_FOLDER [--analyse [--view]] [--inspect] [--color-by NAME] [--ratios Y:X ...]
+                   [--series NAME ...] [--regression METHOD] [--where COND] [--from TIME]
+                   [--to TIME]
+    plumeIR analyse RESULTS_FOLDER [RESULTS_FOLDER ...] [options]   (plumeIR.analysis.cli)
+    plumeIR plot RESULTS_FOLDER {list,ratio,series,canvas} [...] (plumeIR.plot_cli)
+    plumeIR sun CONFIG [--csv FILE]                            (plumeIR.sun_cli)
+    plumeIR sounding --lat LAT --lon LON --time TIME [options] (plumeIR.atmosphere.cli)
 
 Runs the whole retrieval for one config and writes one folder per run
 (``plumeIR.output``): the config as run, the long and wide results tables,
 every fit (``fits.npz``), a summary (with the final gas ratios of ``*PLOT``)
 and the log.
 
-Inspection (M3c, ``plumeIR.plotting.inspector``): ``--inspect`` on a run
+Inspection (M3c, ``plumeIR.plotting.inspector``): ``--inspect`` on a results
 folder reopens it — fits, time series and ratios — and steps through its
 spectra without refitting (← / →, PgUp / PgDn, Home / End, or click a point).
+``--ratios``, ``--series``, ``--regression`` and the filter (``--where``,
+``--from``, ``--to``) choose what it shows.
 With a config, the run comes first and its folder is inspected at the end.
 A ``--plot`` run also turns its window into the inspector when it finishes.
 
 Composition analysis (``plumeIR.analysis``): ``--analyse`` writes the
-analysis of the run to ``RUN_FOLDER/analysis/`` once its results are
+analysis of the series to ``RESULTS_FOLDER/analysis/`` once its results are
 written, with the defaults of ``plumeIR analyse`` (2-minute windows, ratios
-against SO2, every target).  It reads the run from its folder, as
-``plumeIR analyse RUN_FOLDER`` does afterwards, so the two give the same
-files.  On a run folder it analyses the folder.  With ``--inspect`` the
+against SO2, every target).  It reads the series from its results folder, as
+``plumeIR analyse RESULTS_FOLDER`` does afterwards, so the two give the same
+files.  On a results folder it analyses the folder.  With ``--inspect`` the
 analysis comes first.  A run stopped by Ctrl-C is not analysed, and a
 failed analysis is logged and never costs the run's results.
 
 Plotting (``plumeIR.plotting``): ``--plot`` opens a window showing the fits,
 target time series and gas ratios, as v2's analysis canvas, and stays open at
 the end until closed.  ``--save-plots`` writes a snapshot of the canvas at each
-redraw (``plots/frames/``) and the final figures (``plots/``) to the run folder.
+redraw (``plots/frames/``) and the final figures (``plots/``) to the results folder.
 Every result enters the run state as it arrives, but the canvas is redrawn at
 most once per ``--redraw-interval`` seconds (default 1) and once at the end:
 drawing costs ~0.2 s per redraw and ~0.3 s per frame on the layer canvas,
@@ -61,18 +68,22 @@ from pathlib import Path
 
 from plumeIR import __version__
 from plumeIR.config.builder import build_from_raw
+from plumeIR.config.objects import SolarGeometry
 from plumeIR.config.parser import read_config
 from plumeIR.config.paths import resolve_config_paths
-from plumeIR.exceptions import PlumeIRError
+from plumeIR.exceptions import InsufficientDataError, PlumeIRError
 from plumeIR.output import (
-    FRAMES_DIR, LOG_NAME, PLOTS_DIR, RunInfo, make_run_dir, run_summary,
+    FRAMES_DIR, LOG_NAME, PLOTS_DIR, RunInfo, make_results_dir, observation_table, run_summary,
     preprocess_summary, write_fits, write_preprocess,
     write_resolved_config, write_results, write_summary,
 )
 from plumeIR.path_tracer import tracer_report
 from plumeIR.pipeline import collect_run, prepare_run, stream_run
-from plumeIR.plotting.state import RunState
+from plumeIR.plotting.ratio_fit import REGRESSIONS
+from plumeIR.plotting.state import SeriesState
 from plumeIR.provenance import package_versions
+from plumeIR.quantities import QuantityTable
+from plumeIR.reference.solar_spectrum import locate_solar_spectrum
 from plumeIR.rfm_setup import require_rfm
 
 # Not __name__: under ``python -m`` that is "__main__", outside the 'plumeIR'
@@ -87,7 +98,7 @@ _LOGGERS = ("plumeIR", "rfmwrapper", "mieEODG")
 _CONSOLE_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
 _FILE_FORMAT    = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
-DEFAULT_OUTPUT_DIR = Path("plumeIR_runs")
+DEFAULT_OUTPUT_DIR = Path("plumeIR_results")
 #: First arguments that start the composition analysis instead of a run.
 ANALYSE_COMMANDS = ("analyse", "analyze")
 
@@ -104,40 +115,69 @@ def build_parser() -> argparse.ArgumentParser:
         prog="plumeIR",
         description="Retrieve plume gas and aerosol columns from OP-FTIR "
                     "spectra, as set out in a plumeIR config file.",
+        epilog="Other commands (each with --help): 'plumeIR plot' plots and 'plumeIR analyse' "
+               "analyses results folders, 'plumeIR sun' checks a solar config before fitting, "
+               "'plumeIR sounding' downloads a radiosonde profile.",
     )
     p.add_argument("config", type=Path, metavar="CONFIG",
-                   help="the run's .ini config file, or with --inspect or "
-                        "--analyse a finished run's folder")
+                   help="the .ini config file to run, or with --inspect or "
+                        "--analyse a results folder")
     p.add_argument("--parallel", action="store_true",
                    help="fit spectra in a process pool (not with update_params)")
     p.add_argument("--workers", type=int, metavar="N",
                    help="pool size for --parallel (default: one per CPU)")
     p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
                    metavar="DIR",
-                   help="parent of the run folder (default: ./%(default)s)")
+                   help="parent of the results folder (default: ./%(default)s)")
     p.add_argument("--recompute", action="store_true",
                    help="rebuild the references instead of loading them from cache")
     p.add_argument("--plot", action="store_true",
                    help="show the fits, time series and ratios live in a window")
     p.add_argument("--save-plots", action="store_true",
-                   help="write canvas snapshots and final figures to the run "
-                        "folder; without --plot no window is opened (headless)")
+                   help="write canvas snapshots and final figures to the "
+                        "results folder; without --plot no window is opened (headless)")
     p.add_argument("--redraw-interval", type=float, default=1.0, metavar="SECONDS",
                    help="redraw the canvas (and save a frame) at most this often; "
                         "every result still counts. 0 redraws after every "
                         "spectrum (default: %(default)s)")
+    p.add_argument("--color-by", metavar="WHAT",
+                   help="colour the points of the ratio plots by a target (N2O, plume_temp), any "
+                        "window's parameter or fit quality (FIT3_atm_temp, FIT1_R2), time, "
+                        "sun_fraction (solar), tracer (layer: the path from *PATH; solar: "
+                        "XN2O), plume (the SO2 column, else the first target's), species "
+                        "(the y species' own colour) or none; an unknown name lists those "
+                        "there are (default: the config's *PLOT color_by)")
     p.add_argument("--inspect", action="store_true",
-                   help="step through a run's fits, time series and ratios in "
-                        "a window: a run folder is opened as is, a config is "
+                   help="step through the fits, time series and ratios of a series in "
+                        "a window: a results folder is opened as is, a config is "
                         "run first")
+    g = p.add_argument_group("inspector (with --inspect, or --plot once the run is done)")
+    g.add_argument("--ratios", nargs="+", default=[], metavar="Y:X",
+                   help="ratios to show instead of the config's, e.g. HCl:SO2, or any two "
+                        "quantities (give CONFIG before it)")
+    g.add_argument("--series", nargs="+", default=[], metavar="NAME",
+                   help="quantities of the time series (default: the targets)")
+    g.add_argument("--regression", choices=tuple(REGRESSIONS),
+                   help="line of the ratios (default: the config's)")
+    g.add_argument("--where", action="append", default=[], metavar="COND",
+                   help="show only spectra that meet a condition, e.g. --where 'FIT0_R2>0.9' "
+                        "(quote it); repeat to require several")
+    g.add_argument("--from", dest="start", metavar="TIME",
+                   help="show only spectra from this time, instrument clock: HH:MM[:SS] or "
+                        "YYYY-MM-DDTHH:MM[:SS]")
+    g.add_argument("--to", dest="stop", metavar="TIME", help="show only spectra to this time")
     p.add_argument("--analyse", "--analyze", action="store_true", dest="analyse",
                    help="write the composition analysis (ratios, molar fractions) "
-                        "to RUN_FOLDER/analysis/ when the run is done, with the "
-                        "defaults of 'plumeIR analyse'; a run folder is analysed "
+                        "to RESULTS_FOLDER/analysis/ when the run is done, with the "
+                        "defaults of 'plumeIR analyse'; a results folder is analysed "
                         "as is")
+    p.add_argument("--view", action="store_true",
+                   help="with --analyse: then open the analysis in a window, to step "
+                        "through the series' windows")
     p.add_argument("--preprocess-only", action="store_true",
                    help="prepare the run (spectra, references, whole-spectrum "
-                        "background and registration) and write preprocess.csv "
+                        "background and registration, or the sun fraction for "
+                        "a solar config) and write preprocess.csv "
                         "and the summary, without fitting: to look at the "
                         "preprocessing before choosing *PREPROCESS modes")
     p.add_argument("--version", action="version", version=f"plumeIR {__version__}")
@@ -187,14 +227,14 @@ class _Plots:
     or loses its results.
     """
 
-    def __init__(self, args: argparse.Namespace, setup, state: RunState,
-                 run_dir: Path) -> None:
+    def __init__(self, args: argparse.Namespace, setup, state: SeriesState,
+                 results_dir: Path) -> None:
         self.state, self.save = state, args.save_plots
         self.interval = args.redraw_interval
         self._last_draw = float("-inf")     # monotonic time the last redraw ended
         self.n_frames = 0
         self._drawn_count = -1               # n_received at the last redraw
-        self.plots_dir = run_dir / PLOTS_DIR
+        self.plots_dir = results_dir / PLOTS_DIR
         self.label = setup.retrieval.geometry_type.name.lower()
         self.canvas = None
         self.titles: dict = {}
@@ -272,45 +312,76 @@ class _Plots:
         return True
 
 
-def _save_preprocess_plots(run_dir: Path, table, windows: dict | None = None) -> None:
+def _full_sun_ratios(setup, items: list) -> dict | None:
+    """The final ratios over the spectra with the whole sun in view (solar);
+    ``None`` when no spectrum has part of it out of view."""
+    suns = [getattr(item.spectrum, "sun", None) for item in items]
+    if not any(sun is not None and sun.partial for sun in suns):
+        return None
+    state = SeriesState.for_run(setup)
+    for item, sun in zip(items, suns):
+        if not sun.partial:
+            state.add(item)
+    return state.final_ratios()
+
+
+def _save_preprocess_plots(results_dir: Path, table, windows: dict | None = None) -> None:
     """The whole-spectrum preprocessing figures, in ``plots/`` (never fatal)."""
     from plumeIR.preprocess.archive import ARCHIVE_NAME, read_preprocess_archive
-    if not (run_dir / ARCHIVE_NAME).is_file():
+    if not (results_dir / ARCHIVE_NAME).is_file():
         return
     try:
         from plumeIR.plotting.preprocess import save_preprocess_figures
         targets = table.wide() if table is not None and len(table.df) else None
         primary = next((w.targets[0] for w in (windows or {}).values() if w.targets), None)
-        written = save_preprocess_figures(read_preprocess_archive(run_dir),
-                                          run_dir / PLOTS_DIR, targets, primary)
-        logger.info("Preprocessing figures written to %s (%d)", run_dir / PLOTS_DIR,
+        written = save_preprocess_figures(read_preprocess_archive(results_dir),
+                                          results_dir / PLOTS_DIR, targets, primary)
+        logger.info("Preprocessing figures written to %s (%d)", results_dir / PLOTS_DIR,
                     len(written))
     except Exception as exc:     # a figure must never cost the results
         logger.error("Preprocessing figures not written: %s: %s", type(exc).__name__, exc)
 
 
-def inspect(run_dir: Path) -> int:
+def _no_color(color_by: str | None) -> bool:
+    """Whether a ``--color-by`` value names nothing to colour by."""
+    return color_by is None or color_by.lower() == "none"
+
+
+def _inspect_options(args: argparse.Namespace):
+    """``InspectOptions`` from the command line."""
+    # Imported here, as in _Plots: not for a parallel run's workers.
+    from plumeIR.plotting.inspector import InspectOptions
+    return InspectOptions(
+        color_by=args.color_by, ratios=tuple(args.ratios), series=tuple(args.series),
+        regression=REGRESSIONS.get(args.regression), where=tuple(args.where),
+        start=args.start, stop=args.stop)
+
+
+def inspect(results_dir: Path, options=None) -> int:
     """
-    Open a finished run's folder in the inspector and wait until it is closed.
+    Open a results folder in the inspector and wait until it is closed.
 
     Parameters
     ----------
-    run_dir : Path
-        A run folder holding ``fits.npz``.
+    results_dir : Path
+        A results folder holding ``fits.npz``.
+    options : InspectOptions or None
+        What to show, replacing the run's own ``*PLOT`` settings.
 
     Returns
     -------
     int
         Exit status: 0, or 1 when the folder cannot be reopened.
     """
-    from plumeIR.plotting.inspector import Inspector
+    from plumeIR.plotting.inspector import Inspector, InspectOptions
     try:
-        inspector = Inspector.from_run_dir(run_dir, interactive=True)
+        inspector = Inspector.from_results_dir(results_dir, interactive=True,
+                                               options=options or InspectOptions())
     except PlumeIRError as exc:
         logger.error("%s: %s", type(exc).__name__, exc)
         return 1
     logger.info("Inspecting %s (%d spectra): left/right to step, close the "
-                "window to exit", run_dir, inspector.n_spectra)
+                "window to exit", results_dir, inspector.n_spectra)
     try:
         inspector.hold()
     except KeyboardInterrupt:
@@ -320,28 +391,38 @@ def inspect(run_dir: Path) -> int:
     return 0
 
 
-def analyse(run_dir: Path, plots: bool = True) -> int:
+def analyse(results_dir: Path, plots: bool = True, color_by: str | None = None,
+            view: bool = False) -> int:
     """
-    Write a run folder's composition analysis to ``RUN_FOLDER/analysis/``.
+    Write a results folder's composition analysis to ``RESULTS_FOLDER/analysis/``.
 
     Parameters
     ----------
-    run_dir : Path
-        A finished run folder.
+    results_dir : Path
+        A finished results folder.
     plots : bool
         Write the figures as well as the tables.
+    color_by : str or None
+        ``--color-by``, for the ratio figures.
+    view : bool
+        Then open the overview in a window (``--view``).
 
     Returns
     -------
     int
-        Exit status: 0, or 1 when the analysis fails.  A failure is logged;
-        the run's own files are never touched.
+        Exit status: 0, also when the series holds too few spectra for an
+        analysis (logged as a warning, nothing written); 1 when the analysis
+        fails.  A failure is logged; the run's own files are never touched.
     """
     from plumeIR.analysis.cli import ANALYSIS_DIR, run_analysis
-    from plumeIR.analysis.report import SUMMARY_NAME
-    out_dir = run_dir / ANALYSIS_DIR
+    from plumeIR.analysis.report import SUMMARY_NAME, AnalysisSettings
+    out_dir = results_dir / ANALYSIS_DIR
     try:
-        run_analysis([run_dir], out_dir, plots=plots)
+        run_analysis([results_dir], out_dir, AnalysisSettings(ratio_color_by=color_by),
+                     plots=plots, view=view)
+    except InsufficientDataError as exc:
+        logger.warning("No composition analysis: %s", exc)
+        return 0
     except PlumeIRError as exc:
         logger.error("Composition analysis failed: %s: %s", type(exc).__name__, exc)
         return 1
@@ -381,36 +462,46 @@ def run(args: argparse.Namespace) -> int:
                      "sequential: run without --parallel, or set "
                      "update_params: False")
         return 1
+    if not _no_color(args.color_by) or args.ratios or args.series or args.where:
+        labels = [w.label for w in cfg["windows"]]
+        _inspect_options(args).check(QuantityTable.for_windows(
+            dict(zip(labels, cfg["windows"])), dict(zip(labels, cfg["params"])),
+            cfg["geometry"]))
     # RFM is not distributed with plumeIR: fail here, with the steps to get
-    # it, rather than inside the reference build (and before the run folder).
+    # it, rather than inside the reference build (and before the results folder).
     require_rfm()
+    # So is the solar atlas, which every solar fit needs.
+    if isinstance(cfg["geometry"], SolarGeometry):
+        locate_solar_spectrum()
 
     started = datetime.now()
-    run_dir = make_run_dir(args.output_dir, config_path.stem, started)
-    file_handler = logging.FileHandler(run_dir / LOG_NAME, encoding="utf-8")
+    results_dir = make_results_dir(args.output_dir, config_path.stem, started)
+    file_handler = logging.FileHandler(results_dir / LOG_NAME, encoding="utf-8")
     file_levels = _attach_handler(file_handler, logging.DEBUG, _FILE_FORMAT)
     try:
         logger.info("plumeIR %s, config %s", __version__, config_path)
         logger.info("Packages: %s", ", ".join(
             f"{name} {desc}" for name, desc in package_versions().items()))
-        logger.info("Run folder %s", run_dir)
-        write_resolved_config(raw, run_dir)
+        logger.info("Results folder %s", results_dir)
+        write_resolved_config(raw, results_dir)
 
         setup = prepare_run(cfg, recompute=args.recompute)
         if args.preprocess_only:
-            write_preprocess(setup, run_dir)
+            write_preprocess(setup, results_dir)
             if args.save_plots:
-                _save_preprocess_plots(run_dir, None)
+                _save_preprocess_plots(results_dir, None)
             summary = preprocess_summary(setup, RunInfo(
                 config_path=config_path, started=started, finished=datetime.now(),
                 parallel=False, n_workers=None, stopped=False))
-            write_summary(summary, run_dir)
+            write_summary(summary, results_dir)
             for line in summary.rstrip().splitlines():
                 logger.info(line)
-            logger.info("Preprocessing written to %s (no fits: --preprocess-only)", run_dir)
+            logger.info("Preprocessing written to %s (no fits: --preprocess-only)", results_dir)
             return 0
-        state = RunState.for_run(setup)
-        plots = _Plots(args, setup, state, run_dir)
+        state = SeriesState.for_run(setup)
+        if args.color_by is not None:
+            state.color_by = None if _no_color(args.color_by) else args.color_by
+        plots = _Plots(args, setup, state, results_dir)
 
         items, stopped = [], False
         stream = stream_run(setup, parallel=args.parallel, n_workers=args.workers)
@@ -428,34 +519,35 @@ def run(args: argparse.Namespace) -> int:
 
         table = collect_run(setup, items)
         tracer = tracer_report(table, setup.windows, setup.params, setup.geometry)
-        write_results(table, run_dir, tracer)
-        write_preprocess(setup, run_dir)
+        write_results(table, results_dir, tracer, observation_table(setup.spectra))
+        write_preprocess(setup, results_dir)
         if args.save_plots:
-            _save_preprocess_plots(run_dir, table, setup.windows)
+            _save_preprocess_plots(results_dir, table, setup.windows)
         try:
-            write_fits(items, run_dir)
+            write_fits(items, results_dir)
         except OSError as exc:      # the tables are written; only inspection is lost
             logger.error("Could not write the fits for inspection: %s", exc)
         info = RunInfo(config_path=config_path, started=started,
                        finished=datetime.now(), parallel=args.parallel,
                        n_workers=args.workers,
                        stopped=stopped or len(items) < setup.n_spectra)
-        summary = run_summary(setup, table, info, state.final_ratios(), tracer)
-        write_summary(summary, run_dir)
+        summary = run_summary(setup, table, info, state.final_ratios(), tracer,
+                              _full_sun_ratios(setup, items))
+        write_summary(summary, results_dir)
         for line in summary.rstrip().splitlines():
             logger.info(line)
         plots.finish()
-        logger.info("Results written to %s", run_dir)
+        logger.info("Results written to %s", results_dir)
         if stopped:
             if args.analyse:
                 logger.info("Run stopped: not analysed (plumeIR analyse %s "
-                            "analyses what finished)", run_dir)
+                            "analyses what finished)", results_dir)
             return 130
-        status = analyse(run_dir) if args.analyse else 0
+        status = analyse(results_dir, color_by=args.color_by, view=args.view) if args.analyse else 0
         # A --plot window becomes the inspector once the run is done, unless
         # the user closed it during the run.
         if plots.close_window() or args.inspect:
-            return inspect(run_dir) or status
+            return inspect(results_dir, _inspect_options(args)) or status
         return status
     except PlumeIRError as exc:
         logger.error("%s: %s", type(exc).__name__, exc)
@@ -479,11 +571,23 @@ def main(argv: list[str] | None = None) -> int:
         Exit status.
     """
     argv = sys.argv[1:] if argv is None else list(argv)
-    # ``plumeIR analyse ...``: the composition analysis of finished runs.  A
+    # ``plumeIR analyse ...``: the composition analysis of finished series.  A
     # config file named "analyse" in the working directory keeps its meaning.
     if argv and argv[0] in ANALYSE_COMMANDS and not Path(argv[0]).exists():
         from plumeIR.analysis.cli import main as analyse_main
         return analyse_main(argv[1:])
+    # ``plumeIR plot RESULTS_FOLDER ...``: plots of a finished series.
+    if argv and argv[0] == "plot" and not Path(argv[0]).exists():
+        from plumeIR.plot_cli import main as plot_main
+        return plot_main(argv[1:])
+    # ``plumeIR sun CONFIG``: check a solar config before fitting.
+    if argv and argv[0] == "sun" and not Path(argv[0]).exists():
+        from plumeIR.sun_cli import main as sun_main
+        return sun_main(argv[1:])
+    # ``plumeIR sounding ...``: fetch the sounding a run would use.
+    if argv and argv[0] == "sounding" and not Path(argv[0]).exists():
+        from plumeIR.atmosphere.cli import main as sounding_main
+        return sounding_main(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.workers is not None and not args.parallel:
@@ -496,11 +600,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--preprocess-only fits nothing: it does not combine with "
                      "--plot, --inspect or --analyse (--save-plots writes its "
                      "figures)")
+    view = [flag for flag, on in (
+        ("--ratios", args.ratios), ("--series", args.series), ("--regression", args.regression),
+        ("--where", args.where), ("--from", args.start), ("--to", args.stop)) if on]
+    if view and not (args.inspect or args.plot):
+        parser.error(f"{', '.join(view)}: for the inspector, so only with --inspect or --plot "
+                     f"(figures of a results folder: 'plumeIR plot')")
+    if args.view and not args.analyse:
+        parser.error("--view shows the composition analysis, so only with --analyse")
     is_folder = args.config.expanduser().is_dir()
     if is_folder and not (args.inspect or args.analyse):
         parser.error(f"{args.config} is a folder: add --inspect to open a "
-                     f"finished run or --analyse to analyse it, or give a "
-                     f"config file to run")
+                     f"results folder or --analyse to analyse it, use 'plumeIR plot' "
+                     f"to plot it, or give a config file to run")
     if is_folder:
         run_flags = [flag for flag, on in (
             ("--parallel", args.parallel), ("--plot", args.plot),
@@ -509,20 +621,20 @@ def main(argv: list[str] | None = None) -> int:
             if on]
         if run_flags:
             parser.error(f"{', '.join(run_flags)} apply to a run, not to "
-                         f"a finished run folder")
+                         f"a results folder")
 
     console = logging.StreamHandler(sys.stderr)
     levels = _attach_handler(console, logging.INFO, _CONSOLE_FORMAT)
     try:
         if is_folder:
-            run_dir = args.config.expanduser().resolve()
-            status = analyse(run_dir) if args.analyse else 0
+            results_dir = args.config.expanduser().resolve()
+            status = analyse(results_dir, color_by=args.color_by, view=args.view) if args.analyse else 0
             if args.inspect:
-                return inspect(run_dir) or status
+                return inspect(results_dir, _inspect_options(args)) or status
             return status
         return run(args)
     except PlumeIRError as exc:
-        # Config errors, raised before the run folder exists.
+        # Config errors, raised before the results folder exists.
         logger.error("%s: %s", type(exc).__name__, exc)
         return 1
     finally:

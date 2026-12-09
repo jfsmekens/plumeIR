@@ -25,9 +25,10 @@ from plumeIR.analysis.data import (
     BACKGROUND_KEY,
     CompositionTable, ambient_column, composition_table, default_strategy,
 )
-from plumeIR.analysis.ratios import moving_ratio, pooled_ratio, run_ratios, window_indices
+from plumeIR.analysis.ratios import moving_ratio, pooled_ratio, series_ratios, window_indices
 from plumeIR.config.objects import EmissionGeometry, FitWindowConfig, LayerGeometry, PlotConfig
 from plumeIR.exceptions import PlumeIRError
+from plumeIR.quantities import QuantityTable
 from plumeIR.retrieval.results import ResultsTable
 
 GEOM = LayerGeometry(pathlength=2.0, atm_temp=284.0, atm_pres=973.0,
@@ -84,7 +85,7 @@ def _results(seed=0, n=N, t0=T0, r2_low=()):
 
 @pytest.fixture(scope="module")
 def comp():
-    return composition_table(_results(), CONFIG, run="A")
+    return composition_table(_results(), CONFIG, series="A")
 
 
 class TestTable:
@@ -103,6 +104,8 @@ class TestTable:
         em = EmissionGeometry.__new__(EmissionGeometry)
         assert default_strategy("CO2", em, set(), None, None) == "zero"
         assert default_strategy("CO2", object(), set(), None, None) == "none"
+        # solar: a plume part has no ambient air in it
+        assert default_strategy("SO2", object(), set(), None, None, plume=True) == "zero"
 
     def test_ambient_column(self):
         c = ambient_column("CO2", GEOM)
@@ -111,12 +114,12 @@ class TestTable:
         assert np.isnan(ambient_column("SO2", GEOM))
 
     def test_live_view_uses_the_same_ambient_column(self):
-        """``RunState.background_column`` (the live view's ratio panels) and the
+        """``SeriesState.background_column`` (the live view's ratio panels) and the
         composition table's ``ambient`` background are one computation."""
-        from plumeIR.plotting.state import RunState
+        from plumeIR.plotting.state import SeriesState
         from plumeIR.units import molec_cm2_to_g_m2
         bg = {"CO2": 415.0, "CO": 0.12}
-        state = RunState(["SO2", "CO2", "CO", "H2O", "HCl"], geometry=GEOM, background=bg, rh=60.0)
+        state = SeriesState(["SO2", "CO2", "CO", "H2O", "HCl"], geometry=GEOM, background=bg, rh=60.0)
         for gas in ("CO2", "CO", "H2O", "HCl", "SO2", "N2O"):
             ours = ambient_column(gas, GEOM, state.background_vmr, 60.0)
             theirs = state.background_column(gas)
@@ -124,11 +127,11 @@ class TestTable:
         assert state.background_column("CO2", mass=True) == pytest.approx(
             molec_cm2_to_g_m2(ambient_column("CO2", GEOM, bg), "CO2"))
         # a gas fitted in both roles: the target is the plume part
-        assert RunState(["CO2"], geometry=GEOM, dual={"CO2"}).background_column("CO2") == 0.0
+        assert SeriesState(["CO2"], geometry=GEOM, dual={"CO2"}).background_column("CO2") == 0.0
         # and the table's ambient background is the same number
         t = composition_table(_results(), {**CONFIG, "plot": PlotConfig()},
                               background={"SO2": "zero", "HCl": "zero", "CO2": "ambient"})
-        default = RunState(["CO2"], geometry=GEOM)
+        default = SeriesState(["CO2"], geometry=GEOM)
         np.testing.assert_allclose(t.background["CO2"], default.background_column("CO2"),
                                    rtol=1e-12)
 
@@ -163,10 +166,10 @@ class TestTable:
         assert np.isnan(v[[5, 6]]).all() and np.isfinite(v[7])
 
     def test_concat_orders_and_separates_runs(self, comp):
-        later = composition_table(_results(seed=1, t0=T0 + timedelta(days=1)), CONFIG, run="B")
+        later = composition_table(_results(seed=1, t0=T0 + timedelta(days=1)), CONFIG, series="B")
         both = CompositionTable.concat([later, comp])
         assert len(both) == 2 * N
-        assert list(pd.unique(both.run)) == ["A", "B"]
+        assert list(pd.unique(both.series)) == ["A", "B"]
         assert len(np.unique(both.segment)) == 4
 
 
@@ -174,7 +177,7 @@ class TestRatios:
 
     def test_run_ratio_recovers_the_mixture(self, comp):
         # one line over a step 0.03 -> 0.05 lands between, with a large MSWD
-        r = run_ratios(comp, "HCl", "SO2", by="segment")
+        r = series_ratios(comp, "HCl", "SO2", by="segment")
         assert len(r) == 2
         assert r.loc[1, "slope"] == pytest.approx(R2, rel=0.02)     # after the gap: 0.05 only
         assert r.loc[1, "intercept"] == pytest.approx(HCL_OFFSET, rel=0.3)
@@ -246,7 +249,7 @@ class TestPlots:
         return Figure().add_subplot()
 
     def test_time_values(self, comp):
-        from plumeIR.plotting.analysis import time_values
+        from plumeIR.plotting.time_axis import time_values
         x, per_min = time_values(comp.time, "elapsed")
         assert per_min == 1.0 and x[0] == 0.0
         assert x[1] == pytest.approx(STEP / 60.0)
@@ -267,7 +270,7 @@ class TestPlots:
         y = np.asarray(curve.get_ydata(), float)
         assert y.size == N + 1 and np.isnan(y[GAP_AT])          # one break, at the gap
         np.testing.assert_allclose(np.delete(y, GAP_AT), mr.table.slope, equal_nan=True)
-        assert any(l.get_label().startswith("run 0.04") for l in ax.get_lines())
+        assert any(l.get_label().startswith("series 0.04") for l in ax.get_lines())
         assert "HCl" in ax.get_ylabel() and ax.get_xlabel() == "Elapsed time [min]"
 
     def test_window_quality(self, comp):
@@ -283,10 +286,10 @@ class TestPlots:
             draw_window_quality(ax, mr, "r2")
 
     def test_run_ratios_one_point_per_run(self, comp):
-        from plumeIR.plotting.analysis import draw_run_ratios
+        from plumeIR.plotting.analysis import draw_series_ratios
         ax = self._ax()
-        table = run_ratios(comp, "HCl", "SO2", by="segment")
-        draw_run_ratios(ax, table, time="elapsed")
+        table = series_ratios(comp, "HCl", "SO2", by="segment")
+        draw_series_ratios(ax, table, time="elapsed")
         line = ax.containers[0].lines[0]
         x = np.asarray(line.get_xdata(), float)
         np.testing.assert_allclose(line.get_ydata(), table.slope)
@@ -309,23 +312,97 @@ class TestPlots:
         with pytest.raises(PlumeIRError, match="rows"):
             draw_window_scatter(ax, other, mr, at)
 
+    def test_color_is_the_retrieved_quantity(self, comp):
+        from plumeIR.plotting.analysis_figures import _colors
+        table = _results()
+        colors, _ = _colors(comp, "HCl", QuantityTable.from_table(table, GEOM))
+        np.testing.assert_array_equal(colors.values, table.species_series("HCl").to_numpy())
+        assert _colors(comp, "rainbow", None) == (None, False)      # logged, not raised
+
+    @pytest.mark.parametrize("color_by", ["species", "time", "visible", "plume", "none", "hcl", "FIT0_R2", "CH4"])
+    def test_colored_window_scatter(self, comp, tmp_path, color_by):
+        from plumeIR.plotting.analysis_figures import save_analysis_figures
+        out = save_analysis_figures(comp, tmp_path, pairs=[("HCl", "SO2")], color_by=color_by,
+                                    quantities=QuantityTable.from_table(_results(), GEOM))
+        assert all(p.is_file() for p in out)
+
+    def test_poorly_constrained_windows_do_not_set_the_axis(self, comp):
+        from dataclasses import replace
+        from matplotlib.figure import Figure
+        from plumeIR.plotting.analysis import draw_moving_ratio, limit_to_constrained
+        mr = moving_ratio(comp, "HCl", "SO2", 2.0)
+
+        ax = Figure().add_subplot()
+        draw_moving_ratio(ax, mr)
+        before = ax.get_ylim()
+        assert limit_to_constrained(ax, [mr]) == 0
+        assert ax.get_ylim() == before          # nothing poor: left alone
+
+        table = mr.table.copy()
+        good = np.flatnonzero(np.isfinite(table["slope"]))
+        for at, slope in zip(good[:2], (-300.0, 0.04)):      # one off the axis, one only its band
+            table.loc[at, ["slope", "slope_err"]] = slope, 2e5
+        ax = Figure().add_subplot()
+        bad = replace(mr, table=table)
+        draw_moving_ratio(ax, bad)
+        assert limit_to_constrained(ax, [bad], include=(0.5, np.nan)) == 1
+        lo, hi = ax.get_ylim()
+        assert -1 < lo < 0.04 and 0.5 < hi < 1
+        assert any("1 poorly constrained window off" in t.get_text() for t in ax.texts)
+
+    def test_noise_does_not_set_the_series_axis(self, comp):
+        from dataclasses import replace
+        from matplotlib.figure import Figure
+        from plumeIR.analysis.ratios import pooled_ratio, window_spread
+        from plumeIR.plotting.analysis import (
+            draw_series_ratios, limit_series_axis, well_constrained,
+        )
+        mr = moving_ratio(comp, "HCl", "SO2", 2.0)
+        line = series_ratios(comp, "HCl", "SO2", by="segment")
+        pooled = pooled_ratio(comp, "HCl", "SO2", 2.0, by="segment")
+
+        def limits(m):
+            ax = Figure().add_subplot()
+            sp = window_spread(m, by="segment")
+            draw_series_ratios(ax, line, spread=sp, pooled=pooled)
+            n = limit_series_axis(ax, line, sp, window_spread(well_constrained(m), by="segment"),
+                                  pooled)
+            return n, ax.get_ylim()
+
+        assert limits(mr)[0] == 0
+        table = mr.table.copy()
+        at = np.flatnonzero(np.isfinite(table["slope"]) & (table["segment"] == 0))
+        # a fifth of the segment's windows wild, with errors to match
+        table.loc[at[::5], ["slope", "slope_err"]] = 300.0, 2e5
+        n, (lo, hi) = limits(replace(mr, table=table))
+        assert n == 1 and -1 < lo < hi < 1
+        good = well_constrained(replace(mr, table=table)).table["slope"]
+        assert good.iloc[at[::5]].isna().all()
+        assert good.max() < 1 and good.notna().sum() > len(table) / 2
+
+    def test_sun_fraction_missing_warns(self, comp, tmp_path, caplog):
+        from plumeIR.plotting.analysis_figures import save_analysis_figures
+        save_analysis_figures(comp, tmp_path, pairs=[("HCl", "SO2")], color_by="visible")
+        assert "visible" in caplog.text
+
     def test_save_analysis_figures(self, comp, tmp_path):
-        from plumeIR.plotting.analysis import default_pairs, save_analysis_figures
+        from plumeIR.plotting.analysis_figures import default_pairs, save_analysis_figures
         assert default_pairs(comp) == [("HCl", "SO2"), ("CO2", "SO2")]
         with pytest.raises(PlumeIRError, match="reference"):
             default_pairs(comp, "CO")
         out = save_analysis_figures(comp, tmp_path, pairs=[("HCl", "SO2")], widths=(1.0, 2.0))
         names = sorted(p.name for p in out)
         # two segments, one run: the per-segment figure is written
-        assert names == ["analysis_ratio_HCl_SO2.png", "analysis_runs.png",
-                         "analysis_window_HCl_SO2.png"]
+        assert names == ["analysis_ratio_HCl_SO2.png", "analysis_series.png",
+                         "analysis_window_HCl_SO2.png", "window_quality_HCl_SO2.png"]
+        assert (tmp_path / "diagnostics" / "window_quality_HCl_SO2.png").is_file()
         assert all(p.stat().st_size > 0 for p in out)
 
 
 @pytest.fixture(scope="module")
 def two_days(comp):
     """Run A and a run B a day later."""
-    later = composition_table(_results(seed=1, t0=T0 + timedelta(days=1)), CONFIG, run="B")
+    later = composition_table(_results(seed=1, t0=T0 + timedelta(days=1)), CONFIG, series="B")
     return CompositionTable.concat([comp, later])
 
 
@@ -335,10 +412,10 @@ class TestRuns:
 
     def test_select(self, two_days):
         mr = moving_ratio(two_days, "HCl", "SO2", 2.0)
-        sub = mr.select(two_days.run == "B")
-        assert len(sub.table) == N and (sub.table.run == "B").all()
+        sub = mr.select(two_days.series == "B")
+        assert len(sub.table) == N and (sub.table.series == "B").all()
         pd.testing.assert_frame_equal(
-            sub.table, mr.table[mr.table.run == "B"].reset_index(drop=True))
+            sub.table, mr.table[mr.table.series == "B"].reset_index(drop=True))
         with pytest.raises(PlumeIRError, match="mask"):
             mr.select(np.ones(3, bool))
 
@@ -365,24 +442,26 @@ class TestRuns:
         from matplotlib.figure import Figure
 
         from plumeIR.analysis.ratios import window_spread
-        from plumeIR.plotting.analysis import draw_run_ratios
+        from plumeIR.plotting.analysis import draw_series_ratios
         mr = moving_ratio(two_days, "HCl", "SO2", 2.0)
-        table, sp = run_ratios(two_days, "HCl", "SO2"), window_spread(mr)
+        table, sp = series_ratios(two_days, "HCl", "SO2"), window_spread(mr)
         ax = Figure().add_subplot()
-        draw_run_ratios(ax, table, spread=sp, spread_label="spread")
+        draw_series_ratios(ax, table, spread=sp, spread_label="spread")
         bars = next(c for c in ax.collections if c.get_label() == "spread")
         ends = np.array([seg[:, 1] for seg in bars.get_segments()])
         np.testing.assert_allclose(ends, sp[["lower", "upper"]].to_numpy())
         with pytest.raises(PlumeIRError, match="indexed"):
-            draw_run_ratios(ax, table, spread=window_spread(mr, by="segment"))
+            draw_series_ratios(ax, table, spread=window_spread(mr, by="segment"))
 
     def test_figures_per_run(self, two_days, tmp_path):
-        from plumeIR.plotting.analysis import save_analysis_figures
+        from plumeIR.plotting.analysis_figures import save_analysis_figures
         out = save_analysis_figures(two_days, tmp_path, pairs=[("HCl", "SO2")])
         assert sorted(p.name for p in out) == ["analysis_ratio_HCl_SO2_run01.png",
                                                "analysis_ratio_HCl_SO2_run02.png",
-                                               "analysis_runs.png",
-                                               "analysis_window_HCl_SO2.png"]
+                                               "analysis_series.png",
+                                               "analysis_window_HCl_SO2.png",
+                                               "window_quality_HCl_SO2_run01.png",
+                                               "window_quality_HCl_SO2_run02.png"]
         with pytest.raises(PlumeIRError, match="widths"):
             save_analysis_figures(two_days, tmp_path, widths=())
 
@@ -411,11 +490,11 @@ class TestPooled:
         for col in ("value", "scd"):
             df.loc[so2, col] = new_so2
             df.loc[hcl, col] = new_hcl
-        return composition_table(ResultsTable(df=df), CONFIG, run="A")
+        return composition_table(ResultsTable(df=df), CONFIG, series="A")
 
     def test_pooled_follows_the_within_ratio(self):
         comp = self._drifting()
-        run = run_ratios(comp, "HCl", "SO2", by="segment")
+        run = series_ratios(comp, "HCl", "SO2", by="segment")
         pooled = pooled_ratio(comp, "HCl", "SO2", 1.0, by="segment")
         assert list(pooled.index) == [0, 1]
         for k in (0, 1):
@@ -435,15 +514,15 @@ class TestPooled:
     def test_run_plot_draws_pooled(self, two_days):
         from matplotlib.figure import Figure
 
-        from plumeIR.plotting.analysis import draw_run_ratios
-        table = run_ratios(two_days, "HCl", "SO2")
+        from plumeIR.plotting.analysis import draw_series_ratios
+        table = series_ratios(two_days, "HCl", "SO2")
         pooled = pooled_ratio(two_days, "HCl", "SO2", 2.0)
         ax = Figure().add_subplot()
-        draw_run_ratios(ax, table, pooled=pooled, pooled_label="pooled")
+        draw_series_ratios(ax, table, pooled=pooled, pooled_label="pooled")
         c = next(c for c in ax.containers if c.get_label() == "pooled")
         np.testing.assert_allclose(c.lines[0].get_ydata(), pooled.slope)
         with pytest.raises(PlumeIRError, match="pooled"):
-            draw_run_ratios(ax, table, pooled=pooled_ratio(two_days, "HCl", "SO2", 2.0,
+            draw_series_ratios(ax, table, pooled=pooled_ratio(two_days, "HCl", "SO2", 2.0,
                                                            by="segment"))
 
 
@@ -462,7 +541,7 @@ class TestComponents:
         t = pd.DatetimeIndex(pd.Timestamp(T0) + pd.to_timedelta(np.arange(len(X)) * STEP, "s"))
         df = lambda a: pd.DataFrame(a, columns=cls.GASES)  # noqa: E731
         return CompositionTable(time=t, spectrum_id=np.array([str(x) for x in t]),
-                                run=np.array(["S"] * len(X)), segment=np.zeros(len(X), int),
+                                series=np.array(["S"] * len(X)), segment=np.zeros(len(X), int),
                                 raw=df(X), error=df(E), background=df(np.zeros_like(X)),
                                 background_error=df(np.zeros_like(X)),
                                 valid=df(np.ones_like(X, bool)),
@@ -479,6 +558,30 @@ class TestComponents:
         true[:, 1] += second * rng.gamma(2.0, 0.5, n)          # an HCl-only source
         E = np.broadcast_to([1e18, 3e16, 1e17, 6.25e19], true.shape).copy()
         return cls._table(true + rng.normal(0, E), E)
+
+    def test_too_few_spectra_raise_insufficient_data(self):
+        """A run of a few spectra (set 1 of 2021-08-12, 6 spectra) has no
+        window of MIN_POINTS: a named error, not a failed fit (2026-12-03)."""
+        from plumeIR.analysis.components import composition, rank_table
+        from plumeIR.exceptions import InsufficientDataError
+        t = self._draw(3, n=6)
+        with pytest.raises(InsufficientDataError, match="no window holds"):
+            composition(t, intercept="window", width=2.0, jackknife=False)
+        with pytest.raises(InsufficientDataError):
+            rank_table(t, intercept="window", width=2.0)
+
+    def test_analyse_flag_skips_a_short_run(self, monkeypatch, tmp_path, caplog):
+        """``--analyse`` on a run too short to analyse warns and exits 0."""
+        import plumeIR.analysis.cli as cli
+        from plumeIR.__main__ import analyse
+        from plumeIR.exceptions import InsufficientDataError
+
+        def short(*args, **kwargs):
+            raise InsufficientDataError("2 of 6 spectra have every gas valid")
+        monkeypatch.setattr(cli, "run_analysis", short)
+        with caplog.at_level("WARNING"):
+            assert analyse(tmp_path, plots=False) == 0
+        assert "No composition analysis" in caplog.text
 
     def test_two_gases_are_york(self, comp):
         from plumeIR.analysis.components import composition
@@ -708,7 +811,7 @@ class TestReport:
         t = TestComponents._draw(seed)
         t = CompositionTable(**{**t.__dict__,
                                 "time": t.time - t.time[0] + pd.Timestamp(t0),
-                                "run": np.array([label] * len(t))})
+                                "series": np.array([label] * len(t))})
         return analyse_table(t, label, Path("/nowhere") / label, AnalysisSettings())
 
     def test_analyse_table(self):
@@ -719,10 +822,31 @@ class TestReport:
         # each column is the function it names
         assert r.loc["HCl", "pooled"] == pytest.approx(
             pooled_ratio(a.comp, "HCl", "SO2", 2.0).iloc[0].slope)
-        assert r.loc["HCl", "run_line"] == pytest.approx(
-            run_ratios(a.comp, "HCl", "SO2").iloc[0].slope)
+        assert r.loc["HCl", "series_line"] == pytest.approx(
+            series_ratios(a.comp, "HCl", "SO2").iloc[0].slope)
         assert r.loc["HCl", "all_gas"] == pytest.approx(0.035, rel=0.03)
         assert r.loc["HCl", "window_p05"] < r.loc["HCl", "window_median"] < r.loc["HCl", "window_p95"]
+
+    def test_full_sun_ratios(self):
+        """Solar: ratios of the full-sun spectra beside those of every spectrum."""
+        from plumeIR.analysis.report import (
+            AnalysisSettings, _with_full_sun, analysis_summary,
+        )
+        from dataclasses import replace
+        a = self._analysis()
+        st = AnalysisSettings()
+        everything = _with_full_sun(a, np.ones(len(a.comp), bool), st)
+        others = everything.drop(index=a.reference)
+        np.testing.assert_allclose(others.full_sun_line, others.series_line)
+        np.testing.assert_allclose(others.full_sun_pooled, others.pooled)
+        mask = np.arange(len(a.comp)) % 2 == 0
+        half = replace(a, ratios=_with_full_sun(a, mask, st))
+        assert (half.ratios.drop(index=a.reference).full_sun_n <= mask.sum()).all()
+        assert a.comp.valid.to_numpy().sum() > 0          # the table itself is untouched
+        assert "full sun" in analysis_summary([half], st)
+        assert "full sun" not in analysis_summary([a], st)
+        none = _with_full_sun(a, np.zeros(len(a.comp), bool), st)
+        assert none.full_sun_line.isna().all()
 
     def test_analyse_table_refuses(self):
         from plumeIR.analysis.report import AnalysisSettings, analyse_table
@@ -753,6 +877,75 @@ class TestReport:
         assert tuple(args.exclude) == ("WATER", "ICE")
         assert build_parser().parse_args(["run"]).exclude == ()
 
+    def test_path_tracer_is_left_out(self):
+        """Solar N2O as an ambient gas measures the path (developer, 2026-12-08)."""
+        from types import SimpleNamespace
+
+        from plumeIR.analysis.report import AnalysisSettings, analysis_summary, path_tracers
+        from plumeIR.config.objects import SolarGeometry
+        solar = SolarGeometry(obs_height=0.5, atm_path=Path("/x"))
+
+        def config(geometry, plume=("SO2", "HCl")):
+            return {"geometry": geometry, "windows": [SimpleNamespace(plume_gases=list(plume))]}
+
+        species = ["SO2", "HCl", "N2O"]
+        assert path_tracers(config(solar), species) == ("N2O",)
+        assert path_tracers(config(solar, ("SO2", "N2O")), species) == ()     # plume
+        assert path_tracers(config(GEOM), species) == ()                      # layer
+        assert path_tracers(config(solar), ["SO2", "HCl"]) == ()
+        assert path_tracers(config(solar), ["SO2", "N2O"]) == ()      # nothing would be left
+        from dataclasses import replace
+        a = replace(self._analysis(), tracers=("N2O",))
+        assert "left out        N2O" in analysis_summary([a], AnalysisSettings())
+
+    def test_overview_steps_through_the_analysis_windows(self, tmp_path):
+        from plumeIR.analysis.ratios import window_indices
+        from plumeIR.analysis.report import AnalysisSettings
+        from plumeIR.plotting.analysis_view import AnalysisView
+        a = self._analysis()
+        v = AnalysisView.from_analysis(a, AnalysisSettings())
+        st = v.state
+        # the whole series: the analysis's own numbers
+        assert st.selected is None and len(st.indices) == len(a.comp)
+        assert st.line("HCl").slope == pytest.approx(a.ratios.loc["HCl", "series_line"])
+        assert any(f"{a.ratios.loc['HCl', 'pooled']:.4g}" in line for line in st.summary())
+        # a window: the one in moving_composition.csv
+        assert v.key("right") and st.selected == 0
+        assert v.key("pagedown")
+        k = st.selected
+        dt = a.comp.seconds()
+        assert dt[k] >= dt[0] + 120 > dt[k - 1]
+        np.testing.assert_array_equal(st.indices, window_indices(a.comp, k, 2.0))
+        row = a.moving.table.iloc[k]
+        assert st.fractions().loc["HCl", "fraction"] == row["HCl_frac"]
+        assert st.line("HCl").slope == st.moving["HCl"].table["slope"].iloc[k]
+        assert len(v._shades) == len(v.time_axes)
+        assert v.key("pageup") and st.selected == 0
+        assert v.key("end") and v.key("right") and st.selected == len(a.comp) - 1
+        # a click on a time panel, not on a scatter
+        import matplotlib.dates as mdates
+        x = mdates.date2num(a.comp.time[30])
+        assert v.click(v.time_axes[0], x) and st.selected == 30
+        assert not v.click(v.scatter_axes[0], x)
+        assert v.key("w") and st.selected is None and not v._shades
+        assert not v.key("s")                   # Matplotlib's
+        assert v.save(tmp_path / "o.png").stat().st_size > 0
+
+    def test_overview_without_a_composition_in_the_window(self):
+        from dataclasses import replace
+
+        from plumeIR.analysis.report import AnalysisSettings
+        from plumeIR.plotting.analysis_state import AnalysisState
+        from plumeIR.plotting.analysis_view import AnalysisView
+        a = self._analysis()
+        t = a.moving.table.copy()
+        t.loc[5, [c for c in t if c.endswith("_frac")]] = np.nan
+        a = replace(a, moving=replace(a.moving, table=t))
+        v = AnalysisView(AnalysisState(a, AnalysisSettings()))
+        v.state.select(5)
+        v._draw_donut(v.donut_axes[0], window=True)
+        assert "no composition" in v.donut_axes[0].texts[0].get_text()
+
     def test_write_and_figures(self, tmp_path):
         from plumeIR.analysis.report import (
             AnalysisSettings, analysis_summary, write_analysis,
@@ -770,14 +963,15 @@ class TestReport:
         assert "no H2O target: dry gases" in text and "pooled" in text
         figs = save_composition_figures(one, tmp_path / "one", s)
         names = {p.name for p in figs}
-        assert {"composition.png", "rank.png", "analysis_ratio_HCl_SO2.png"} <= names
-        assert "composition_runs.png" not in names
+        assert {"overview.png", "composition.png", "analysis_ratio_HCl_SO2.png"} <= names
+        assert tmp_path / "one" / "diagnostics" / "rank.png" in figs
+        assert "composition_series.png" not in names
         # two runs, overlapping in time: one subfolder each, compared in run order
         two = [self._analysis(11, "runA"), self._analysis(13, "runB")]
         figs = save_composition_figures(two, tmp_path / "two", s)
         rel = {str(p.relative_to(tmp_path / "two")) for p in figs}
-        assert {"runA/composition.png", "runB/composition.png", "composition_runs.png",
-                "ratios_runs.png"} <= rel
+        assert {"runA/composition.png", "runB/composition.png", "composition_series.png",
+                "ratios_series.png"} <= rel
 
     def test_cli(self, tmp_path, monkeypatch, capsys):
         import plumeIR.analysis.cli as cli
@@ -785,7 +979,7 @@ class TestReport:
         runs = [tmp_path / "runA", tmp_path / "runB"]
         for r in runs:
             r.mkdir()
-        monkeypatch.setattr(cli, "analyse_runs", lambda dirs, settings: [
+        monkeypatch.setattr(cli, "analyse_series", lambda dirs, settings: [
             self._analysis(11 + 2 * i, Path(d).name) for i, d in enumerate(dirs)])
         # one run: written to RUN/analysis; dispatched from the plumeIR command
         assert plumeir_main(["analyse", str(runs[0]), "--no-plots"]) == 0
@@ -854,14 +1048,14 @@ class TestHonestErrors:
 
     def test_columns_and_quoted_error(self, comp):
         from plumeIR.analysis.ratios import quoted_error
-        rr = run_ratios(comp, "HCl", "SO2")              # one run, 11 two-minute blocks
+        rr = series_ratios(comp, "HCl", "SO2")              # one run, 11 two-minute blocks
         assert {"slope_err_jk", "n_blocks"} <= set(rr.columns)
         assert rr.n_blocks.iloc[0] == 11 and np.isfinite(rr.slope_err_jk).all()
         np.testing.assert_allclose(quoted_error(rr), rr.slope_err_jk)
-        seg = run_ratios(comp, "HCl", "SO2", by="segment")   # the second segment: 4 blocks
+        seg = series_ratios(comp, "HCl", "SO2", by="segment")   # the second segment: 4 blocks
         assert list(seg.n_blocks) == [7, 4] and np.isnan(seg.slope_err_jk.iloc[1])
         assert quoted_error(seg)[1] == seg.slope_err.iloc[1]
-        none = run_ratios(comp, "HCl", "SO2", jackknife_width=None)
+        none = series_ratios(comp, "HCl", "SO2", jackknife_width=None)
         assert np.isnan(none.slope_err_jk).all()
         np.testing.assert_allclose(quoted_error(none), none.slope_err)     # falls back to York
         pr = pooled_ratio(comp, "HCl", "SO2", 2.0)
@@ -870,7 +1064,7 @@ class TestHonestErrors:
         np.testing.assert_allclose(none.slope, rr.slope)
 
     def test_too_few_blocks(self, comp):
-        rr = run_ratios(comp, "HCl", "SO2", jackknife_width=20.0)     # 1-2 blocks per segment
+        rr = series_ratios(comp, "HCl", "SO2", jackknife_width=20.0)     # 1-2 blocks per segment
         assert np.isnan(rr.slope_err_jk).all() and (rr.n_blocks < 5).all()
 
     def test_jackknife_is_calibrated_on_independent_noise(self):
@@ -884,7 +1078,7 @@ class TestHonestErrors:
             X["SO2"] = x_true + rng.normal(0, sx)
             X["HCl"] = 0.035 * x_true + 4e17 + rng.normal(0, sy)
             tt = TestComponents._table(X.to_numpy(), t.error.to_numpy())
-            r = run_ratios(tt, "HCl", "SO2").iloc[0]
+            r = series_ratios(tt, "HCl", "SO2").iloc[0]
             slopes.append(r.slope)
             jk.append(r.slope_err_jk)
         assert np.median(jk) / np.std(slopes) == pytest.approx(1.0, abs=0.2)
@@ -895,7 +1089,7 @@ class TestHonestErrors:
         import types
 
         import plumeIR.output as output
-        from plumeIR.analysis.report import AnalysisSettings, analyse_runs, analysis_summary
+        from plumeIR.analysis.report import AnalysisSettings, analyse_series, analysis_summary
         df = _results().df
         so2 = df[df.parameter == "SO2"]
         noise = 1 + 0.02 * np.random.default_rng(5).normal(size=len(so2))
@@ -907,9 +1101,9 @@ class TestHonestErrors:
                         is_target=False, varied=False)
         table = ResultsTable(df=pd.concat([so2, aero, wt], ignore_index=True))
         (tmp_path / "em").mkdir()
-        monkeypatch.setattr(output, "load_run", lambda d, **kw: types.SimpleNamespace(
-            run_dir=Path(d), table=table, config=CONFIG))
-        (a,) = analyse_runs([tmp_path / "em"])
+        monkeypatch.setattr(output, "load_results", lambda d, **kw: types.SimpleNamespace(
+            results_dir=Path(d), table=table, config=CONFIG))
+        (a,) = analyse_series([tmp_path / "em"])
         # the acid as moles: 0.65 of the particle mass, over the molar mass of H2SO4
         from plumeIR import species
         expect = species.component_columns("H2SO4_aq", aero.scd.to_numpy(), 0.65)["H2SO4"]
@@ -919,10 +1113,10 @@ class TestHonestErrors:
         assert a.ratios.loc["H2SO4_aq", "unit"] == "mol/mol"          # acid moles
         text = analysis_summary([a], AnalysisSettings())
         assert "mass fraction (of every" in text and "molar fraction (of" not in text
-        monkeypatch.setattr(output, "load_run", lambda d, **kw: types.SimpleNamespace(
-            run_dir=Path(d), table=ResultsTable(df=aero), config=CONFIG))
+        monkeypatch.setattr(output, "load_results", lambda d, **kw: types.SimpleNamespace(
+            results_dir=Path(d), table=ResultsTable(df=aero), config=CONFIG))
         with pytest.raises(PlumeIRError, match="at least two species"):
-            analyse_runs([tmp_path / "em"])
+            analyse_series([tmp_path / "em"])
 
 
 
@@ -947,7 +1141,7 @@ class TestMass:
         df = lambda a: pd.DataFrame(a, columns=cols)  # noqa: E731
         n = len(X)
         return CompositionTable(
-            time=t.time, spectrum_id=t.spectrum_id, run=t.run, segment=t.segment,
+            time=t.time, spectrum_id=t.spectrum_id, series=t.series, segment=t.segment,
             raw=df(X[cols].to_numpy()), error=df(E[cols].to_numpy()),
             background=df(np.zeros((n, 5))), background_error=df(np.zeros((n, 5))),
             valid=df(np.ones((n, 5), bool)), strategy={g: "zero" for g in cols},
@@ -1039,7 +1233,7 @@ class TestCorrelatedErrors:
         df = lambda a: pd.DataFrame(a, columns=cls.GASES)  # noqa: E731
         bkg = np.zeros_like(X) if strategy == "zero" else np.tile([0, 3e17, 1.27e21], (n, 1))
         return CompositionTable(
-            time=t, spectrum_id=np.array([str(x) for x in t]), run=np.array(["S"] * n),
+            time=t, spectrum_id=np.array([str(x) for x in t]), series=np.array(["S"] * n),
             segment=np.zeros(n, int), raw=df(X), error=df(E), background=df(bkg),
             background_error=df(np.where(bkg > 0, 0.5 * E, 0.0)),
             valid=df(np.ones_like(X, bool)), strategy={g: strategy for g in cls.GASES},
@@ -1083,9 +1277,9 @@ class TestCorrelatedErrors:
         t = self._table()
         x, sx = t.column("CO")
         y, sy = t.column("CO2")
-        line = run_ratios(t, "CO2", "CO", jackknife_width=None).iloc[0]
+        line = series_ratios(t, "CO2", "CO", jackknife_width=None).iloc[0]
         assert line.slope == pytest.approx(york_fit(x, y, sx, sy, -0.7).slope, rel=1e-10)
-        zero = run_ratios(t, "CO2", "CO", jackknife_width=None, r=0.0).iloc[0]
+        zero = series_ratios(t, "CO2", "CO", jackknife_width=None, r=0.0).iloc[0]
         assert zero.slope == pytest.approx(york_fit(x, y, sx, sy).slope, rel=1e-10)
         assert zero.slope != pytest.approx(line.slope, rel=1e-6)
         mr = moving_ratio(t, "CO2", "CO", 5.0)

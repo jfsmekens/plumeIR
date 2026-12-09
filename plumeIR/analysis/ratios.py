@@ -1,11 +1,11 @@
 """
-Gas ratios over moving windows and per run.
+Gas ratios over moving windows and per series.
 
 :func:`moving_ratio` fits, for every spectrum, the York line of one gas
 against another over the spectra in a window around it, giving the ratio at
 the acquisition rate: slope, its error (scaled by √MSWD when above 1, as
 :func:`plumeIR.regression.york_fit` quotes it), intercept, MSWD and n.  The
-window is a width in minutes or in spectra, **centred** (finished runs: the
+window is a width in minutes or in spectra, **centred** (a finished series: the
 best estimate, using later spectra) or **trailing** (live: only the past,
 lagging a real change by half a width) — developer, 2026-11-16.  A window
 never crosses a gap in the acquisition (:attr:`CompositionTable.segment`).
@@ -20,11 +20,11 @@ intercept, so the slope is unchanged; ``excess=True`` uses the table's
 backgrounds instead (the intercept then measures what the background did not
 remove, e.g. a second, steady source).
 
-:func:`run_ratios` gives one line per run (or acquisition segment), for
-comparing runs and days; :func:`pooled_ratio` one slope per run from the
+:func:`series_ratios` gives one line per series (or acquisition segment), for
+comparing series and days; :func:`pooled_ratio` one slope per series from the
 covariation within short stretches, robust to a background that drifts
 slowly with the plume level; :func:`window_spread` the range of the moving
-windows' slopes within each run.
+windows' slopes within each series.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ class MovingRatio:
         The ratio is in mass (g g⁻¹), not moles.
     table : pandas.DataFrame
         One row per spectrum of the composition table (same order), with
-        ``time``, ``run``, ``segment`` and :data:`COLUMNS`; NaN where the
+        ``time``, ``series``, ``segment`` and :data:`COLUMNS`; NaN where the
         window held fewer than ``min_points`` valid points or the line failed.
     """
     y:         str
@@ -85,8 +85,8 @@ class MovingRatio:
 
     def select(self, mask: np.ndarray) -> "MovingRatio":
         """
-        The rows where ``mask`` is true (one run, one segment), for plots
-        that overlay runs; the windows are those already fitted.
+        The rows where ``mask`` is true (one series, one segment), for plots
+        that overlay series; the windows are those already fitted.
         """
         mask = np.asarray(mask, dtype=bool)
         if mask.shape != (len(self.table),):
@@ -229,7 +229,7 @@ def moving_ratio(
         Window width, in ``unit``.
     unit : {'minutes', 'spectra'}
     placement : {'centred', 'trailing'}
-        Centred for finished runs, trailing for live processing.
+        Centred for a finished series, trailing for live processing.
     excess : bool
         Fit background-removed columns (the table's strategies).
     min_points : int
@@ -269,7 +269,7 @@ def moving_ratio(
             rows[i] = _line(xv[w], yv[w], sx[w], sy[w], rv[w], min_points)
     table = pd.DataFrame(rows, columns=list(COLUMNS))
     table.insert(0, "segment", comp.segment)
-    table.insert(0, "run", comp.run)
+    table.insert(0, "series", comp.series)
     table.insert(0, "time", comp.time)
     table.insert(0, "spectrum_id", comp.spectrum_id)
     return MovingRatio(y=y, x=x, width=float(width), unit=unit, placement=placement, mass=mass,
@@ -300,7 +300,7 @@ def _block_jackknife(slope_without, labels: np.ndarray) -> tuple[float, int]:
 
 def quoted_error(table: pd.DataFrame) -> np.ndarray:
     """
-    The error to quote for each line of a :func:`run_ratios` or
+    The error to quote for each line of a :func:`series_ratios` or
     :func:`pooled_ratio` table: the jackknife where it exists, else York's.
     """
     york = table["slope_err"].to_numpy(float)
@@ -310,26 +310,26 @@ def quoted_error(table: pd.DataFrame) -> np.ndarray:
     return np.where(np.isfinite(jk), jk, york)
 
 
-def run_ratios(comp: CompositionTable, y: str, x: str, *, by: str = "run",
+def series_ratios(comp: CompositionTable, y: str, x: str, *, by: str = "series",
                excess: bool = False, min_points: int = MIN_POINTS,
                r: float | None = None, jackknife_width: float | None = JACKKNIFE_WIDTH,
                unit: str = "minutes", mass: bool | None = None) -> pd.DataFrame:
     """
-    One York line of ``y`` against ``x`` per run (or acquisition segment).
+    One York line of ``y`` against ``x`` per series (or acquisition segment).
 
     The York error (``slope_err``, √MSWD-scaled above 1) assumes one
-    composition over the run and independent points.  ``slope_err_jk`` is a
+    composition over the series and independent points.  ``slope_err_jk`` is a
     delete-one-block jackknife over consecutive blocks of
     ``jackknife_width``: it also carries slow variation between stretches
-    of the run and correlation between neighbouring spectra, and is the
-    error to quote.  Measured on the layer validation run (2026-11-16):
+    of the series and correlation between neighbouring spectra, and is the
+    error to quote.  Measured on the layer validation series (2026-11-16):
     1.4-1.9× the York error, where noise
     correlated at the observed lag-1 0.35 would give 1.07×; on synthetic
     data both are calibrated (error / scatter 0.94-1.00).
 
     Parameters
     ----------
-    by : {'run', 'segment'}
+    by : {'series', 'segment'}
     jackknife_width : float or None
         Block width in ``unit``; ``None`` for no jackknife (NaN).
     unit : {'minutes', 'spectra'}
@@ -341,12 +341,12 @@ def run_ratios(comp: CompositionTable, y: str, x: str, *, by: str = "run",
     Returns
     -------
     pandas.DataFrame
-        Indexed by run label (or segment), with ``start``, ``stop``,
+        Indexed by series label (or segment), with ``start``, ``stop``,
         :data:`COLUMNS`, ``slope_err_jk`` and ``n_blocks``.
     """
-    if by not in ("run", "segment"):
-        raise PlumeIRError(f"by must be 'run' or 'segment', got {by!r}")
-    key = comp.run if by == "run" else comp.segment
+    if by not in ("series", "segment"):
+        raise PlumeIRError(f"by must be 'series' or 'segment', got {by!r}")
+    key = comp.series if by == "series" else comp.segment
     mass = mass_ratio(comp, y, x) if mass is None else mass
     xv, sx = comp.column(x, excess, mass)
     yv, sy = comp.column(y, excess, mass)
@@ -373,39 +373,39 @@ def run_ratios(comp: CompositionTable, y: str, x: str, *, by: str = "run",
     return df[["start", "stop", *COLUMNS, "slope_err_jk", "n_blocks"]]
 
 
-def window_spread(mr: MovingRatio, *, by: str = "run",
+def window_spread(mr: MovingRatio, *, by: str = "series",
                   quantiles: tuple[float, float] = (0.05, 0.95)) -> pd.DataFrame:
     """
-    The spread of the moving-window slopes within each run (or segment).
+    The spread of the moving-window slopes within each series (or segment).
 
-    A run's single York line hides how much its composition moved: on the
-    layer validation run HCl/SO2 is 0.0358 ± 0.0005 over the run while its
+    A series' single York line hides how much its composition moved: on the
+    layer validation series HCl/SO2 is 0.0358 ± 0.0005 over the series while its
     1-minute windows range over 0.029-0.040 (5-95%).  This gives that range
-    beside :func:`run_ratios`, for comparing runs whatever their length.
+    beside :func:`series_ratios`, for comparing series whatever their length.
 
     Parameters
     ----------
     mr : MovingRatio
         Its spread depends on its width: narrower windows follow faster
         changes and carry more noise.
-    by : {'run', 'segment'}
+    by : {'series', 'segment'}
     quantiles : (float, float)
         Lower and upper quantiles of the window slopes.
 
     Returns
     -------
     pandas.DataFrame
-        Indexed like :func:`run_ratios` (run label or segment), with
+        Indexed like :func:`series_ratios` (series label or segment), with
         ``median``, ``lower``, ``upper`` (the quantiles) and ``n_windows``
-        (windows with a slope).  NaN where a run has no window with a slope.
+        (windows with a slope).  NaN where a series has no window with a slope.
 
     Raises
     ------
     PlumeIRError
         For an unknown ``by`` or quantiles outside [0, 1] or out of order.
     """
-    if by not in ("run", "segment"):
-        raise PlumeIRError(f"by must be 'run' or 'segment', got {by!r}")
+    if by not in ("series", "segment"):
+        raise PlumeIRError(f"by must be 'series' or 'segment', got {by!r}")
     lo, hi = quantiles
     if not 0.0 <= lo <= hi <= 1.0:
         raise PlumeIRError(f"quantiles must satisfy 0 <= lower <= upper <= 1, got {quantiles}")
@@ -466,24 +466,24 @@ def pooled_ratio(
     width: float,
     *,
     unit: str = "minutes",
-    by: str = "run",
+    by: str = "series",
     excess: bool = False,
     min_points: int = MIN_POINTS,
     r: float | None = None,
     mass: bool | None = None,
 ) -> pd.DataFrame:
     """
-    One ratio per run (or segment) from the covariation within short windows.
+    One ratio per series (or segment) from the covariation within short windows.
 
-    The run is cut into consecutive, non-overlapping windows of ``width``
+    The series is cut into consecutive, non-overlapping windows of ``width``
     (anchored at the start of each acquisition segment, never crossing one);
     one slope is fitted through all of them with an intercept per window
     (:func:`plumeIR.regression.york_fit_grouped`).  A background that changes
     between windows goes into the intercepts instead of the slope.
 
-    Why (measured on the layer validation run):
-    the window intercepts of every gas rise over the run together with the
-    mean SO2, so a single line over the run (:func:`run_ratios`) is steeper
+    Why (measured on the layer validation series):
+    the window intercepts of every gas rise over the series together with the
+    mean SO2, so a single line over the series (:func:`series_ratios`) is steeper
     than the composition inside any stretch: HCl/SO2 0.03576 against
     0.0346-0.0352 pooled (1-5 minute windows), CO/SO2 0.00516 against
     0.00488-0.00500.  Pooling is the estimator for the composition of the
@@ -499,7 +499,7 @@ def pooled_ratio(
         Window width in ``unit``: long enough to hold a range of plume
         levels, short enough that the background holds still.
     unit : {'minutes', 'spectra'}
-    by : {'run', 'segment'}
+    by : {'series', 'segment'}
     excess : bool
         Fit background-removed columns.  A background constant within each
         window changes nothing (it goes into the intercepts).
@@ -514,10 +514,10 @@ def pooled_ratio(
     Returns
     -------
     pandas.DataFrame
-        Indexed like :func:`run_ratios`, with ``start``, ``stop`` and
+        Indexed like :func:`series_ratios`, with ``start``, ``stop`` and
         :data:`POOLED_COLUMNS` (``n`` points and ``n_windows`` windows used;
         ``slope_err_jk`` a delete-one-window jackknife, the error to quote,
-        as for :func:`run_ratios`; NaN below :data:`MIN_BLOCKS` windows);
+        as for :func:`series_ratios`; NaN below :data:`MIN_BLOCKS` windows);
         NaN slope where fewer than two windows qualify or the fit fails.
 
     Raises
@@ -525,15 +525,15 @@ def pooled_ratio(
     PlumeIRError
         For invalid window arguments or ``by``.
     """
-    if by not in ("run", "segment"):
-        raise PlumeIRError(f"by must be 'run' or 'segment', got {by!r}")
+    if by not in ("series", "segment"):
+        raise PlumeIRError(f"by must be 'series' or 'segment', got {by!r}")
     mass = mass_ratio(comp, y, x) if mass is None else mass
     xv, sx = comp.column(x, excess, mass)
     yv, sy = comp.column(y, excess, mass)
     rv = _error_correlation(comp, y, x, excess, r)
     ok = np.isfinite(xv) & np.isfinite(yv) & (sx > 0) & (sy > 0)
     tile = window_labels(comp, width, unit=unit)
-    key = comp.run if by == "run" else comp.segment
+    key = comp.series if by == "series" else comp.segment
     out = {}
     for k in pd.unique(key):
         sel = (key == k) & ok

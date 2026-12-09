@@ -1,5 +1,5 @@
 """
-The whole-spectrum preprocessing of a run: measure, write, and optionally apply.
+The whole-spectrum preprocessing of a series: measure, write, and optionally apply.
 
 Called by :func:`plumeIR.pipeline.prepare_run` after the references are
 built, with the raw and the preprocessed spectra.  Per product and ``*PREPROCESS`` mode:
@@ -54,7 +54,7 @@ RANGE_MARGIN = 10.0
 #: background is measured: a spectrum is displaced from the template by
 #: ε·ν (up to 0.7 cm⁻¹ at 4500 cm⁻¹ on the layer set), so the template's
 #: band edges can hold source light in the measurement.  Found on a synthetic
-#: run with sharp band edges (a 0.55 against 0.84, 2026-11-16).
+#: series with sharp band edges (a 0.55 against 0.84, 2026-11-16).
 BAND_MARGIN = 1.0
 
 #: Plume bands left out of the relative Planck fit: where the template's plume
@@ -107,6 +107,11 @@ class PreprocessReport:
         Opaque bands of the background product [cm⁻¹].
     excluded : tuple of (float, float)
         Plume bands left out of the emission registration [cm⁻¹].
+    sun : tuple of str
+        Solar: the summary of the sun fractions
+        (:mod:`plumeIR.preprocess.sun_fraction`), whose columns are then the
+        table, one row per spectrum loaded (``fitted`` False for those
+        skipped).
     notes : tuple of str
         Products skipped or failed, and why.
     """
@@ -118,10 +123,18 @@ class PreprocessReport:
     arrays:             dict = field(default_factory=dict, repr=False)
     bands:              tuple = ()
     excluded:           tuple = ()
+    sun:                tuple = ()
     notes:              tuple = ()
+
+    @property
+    def measured(self) -> bool:
+        """Whether there is anything to write."""
+        return self.background != "off" or self.registration != "off" or bool(self.sun)
 
     def summary_lines(self) -> list[str]:
         """Lines for ``summary.txt``."""
+        if self.sun:
+            return list(self.sun)
         t = self.table
         lines = [f"preprocess      background {self.background}, registration "
                  f"{self.registration}"]

@@ -1,27 +1,24 @@
 """
 build_solar_reference — reference pre-computation for the solar occultation
-geometry (Phase 4c).
+geometry.
 
-Ground-based sun/moon tracking.  Pure transmittance: the solar beam is
-attenuated by the slant atmospheric column (and an optional plume).
+Ground-based sun tracking.  Pure transmittance: the solar beam is attenuated
+by the slant atmospheric column (and an optional plume).
 
 Builds, for one fit window:
-  - Vertical optical depth per atmospheric gas (``atm_gas_od``) at the a
-    priori column, via zenith RFM through the full profile.  The forward
-    applies ``OD = scaling · atm_gas_od[gas] · airmass``.  Atmospheric gases
-    are the retrieval *targets* (total-column GHG).
-  - For continuum gases (H2O), the self-continuum component (``atm_gas_od_cont``)
-    via a second zenith RFM run at scaling=2; the self-continuum scales as
-    column² so the forward uses ``OD(s) = s·od + (s²−s)·B`` instead of a plain
-    linear ``s·od`` (which is wrong by tens of % away from the a priori; measured
-    against direct RFM runs).
-  - Vertical total column per atmospheric gas (``atm_gas_refcol``) for the
-    Xgas conversion (column / dry-air column, dry-air from surface pressure).
-  - Optional plume gas / aerosol LUTs (volcanic occultation) — reuses the
-    layer-geometry plume machinery.
+  - One :class:`~plumeIR.reference.slant_table.SlantODTable` per ambient gas
+    (``slant_tables``): the gas's slant optical depth at the a priori profile
+    against solar elevation, from rfmwrapper's upward ray traced through
+    spherical shells with refraction (``slant_path='ray_traced'``), or its
+    plane-parallel counterpart from the same ray at 90° (``'plane_parallel'``).
+    Continuum gases carry the self-continuum part for ``s·OD + (s²−s)·B``.
+    Each table also holds the a priori slant and vertical columns.
+  - Optional plume gas / aerosol LUTs (volcanic occultation), reusing the
+    layer-geometry plume machinery; the plume is a slant column, not scaled
+    by any airmass.
 
-Airmass is a fixed per-spectrum input applied in the forward, NOT here — the
-LUTs are elevation-independent (vertical).
+The elevation is a fixed per-spectrum input, applied in the forward model by
+querying the tables; nothing here depends on it.
 
 NOTE: RFM-calling paths are not unit-tested in CI (need the binary).
 """
@@ -29,7 +26,6 @@ NOTE: RFM-calling paths are not unit-tested in CI (need the binary).
 from __future__ import annotations
 
 import logging
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -41,73 +37,21 @@ from plumeIR.parameters.parameter import ParameterSet
 from plumeIR.constants import H2SO4_AQ
 from plumeIR.reference.aero_lut import AerosolLUT
 from plumeIR.reference.gas_lut import GasLUT
-from plumeIR.reference.reference import Reference, _resolve_cache_dir
+from plumeIR.reference.reference import (
+    Reference, _reference_cache_key, _resolve_cache_dir, _save_reference,
+    load_cached_reference,
+)
+from plumeIR.reference.solar_spectrum import (atlas_digest, locate_solar_spectrum,
+                                              read_solar_spectrum,
+                                              solar_transmittance_on_grid)
+from plumeIR.reference.slant_table import (
+    _SCHEMA_VERSION as _SLANT_SCHEMA, SlantODTable, node_elevations,
+)
 from plumeIR.exceptions import ReferenceComputationError
 from plumeIR.standards import AERO_DEFAULTS, GAS_DEFAULTS, AERO_R0_NODES, plume_temp_nodes_for
 from plumeIR.units import vmr_to_scd
 
 logger = logging.getLogger(__name__)
-
-
-# =============================================================================
-# RFM helper — vertical optical depth of one gas through the full profile
-# =============================================================================
-
-def _vertical_gas_od(
-    atm:      dict,
-    gas:      str,
-    h_obs:    float,
-    wn_start: float,
-    wn_stop:  float,
-    nperwn:   float,
-    scaling:  float = 1.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Vertical (zenith, elev=90°) optical depth of a single gas through the
-    atmosphere above ``h_obs``, with the gas profile column-scaled by
-    ``scaling`` (1.0 = a priori).
-
-    Returns ``(wn, OD)``.
-    """
-    from rfmwrapper import RFM, adjustAtm, writeAtm
-
-    if scaling != 1.0:
-        # adjustAtm scales the whole profile proportionally to match the
-        # surface VMR → a true column scaling.
-        atm = adjustAtm(atm, gas, float(atm[gas][0]) * scaling)
-
-    with tempfile.NamedTemporaryFile(suffix=".atm", delete=False) as tf:
-        atm_path = Path(tf.name)
-    try:
-        writeAtm(atm, str(atm_path))
-        model = RFM(
-            type="zenith",
-            wn_start=wn_start, wn_stop=wn_stop, nperwn=nperwn,
-            gas=gas, elev=90.0, h_obs=h_obs,
-            atm_path=str(atm_path),
-            out="OPT", silent=True,
-        )
-        model.run()
-        opt = model.getSpectra("opt")
-        return opt.wn, opt.data[0]
-    finally:
-        atm_path.unlink(missing_ok=True)
-
-
-def _vertical_total_column(atm: dict, gas: str, h_obs: float) -> float:
-    """
-    Vertical total column [molec/cm²] of a gas above the observer, integrated
-    over the profile from ``h_obs`` to the top of atmosphere.
-    """
-    hgt = np.asarray(atm["HGT"], dtype=float)
-    mask = hgt >= h_obs
-    if mask.sum() < 2:
-        return 0.0
-    return float(vmr_to_scd(
-        np.asarray(atm[gas])[mask], hgt[mask],
-        temp=np.asarray(atm["TEM"])[mask], pres=np.asarray(atm["PRE"])[mask],
-        elev=90.0,
-    ))
 
 
 # =============================================================================
@@ -129,8 +73,8 @@ def build_solar_reference(
     Parameters
     ----------
     window : FitWindowConfig
-        Spectral window and species configuration.  ``atm_gases`` are the
-        retrieval targets (total-column).
+        Spectral window and species configuration.  ``atm_gases`` are
+        ambient gases fitted by profile scaling.
     geometry : SolarGeometry
         Solar geometry (observer height, atmosphere path, optional plume).
     retrieval : Retrieval
@@ -147,13 +91,34 @@ def build_solar_reference(
     Returns
     -------
     Reference
-        With ``atm_gas_od`` (vertical OD per atmospheric gas),
-        ``atm_gas_refcol`` (vertical total columns), optional plume gas /
-        aerosol LUTs, and ``geometry_type == SOLAR``.
+        With ``slant_tables`` (one per ambient gas), optional plume gas /
+        aerosol LUTs, the resolved ``plume_temp`` and ``geometry_type ==
+        SOLAR``.
     """
     from rfmwrapper import readAtm
 
     cache_dir = _resolve_cache_dir(cache_dir, model)
+
+    # Whole-reference cache under the shared key (as layer and emission):
+    # every geometry field, the profile's contents, the parameters' reference
+    # columns, plus the node grids and the rfmwrapper version.  The slant and
+    # plume tables are cached under their own keys besides, so a changed
+    # input that does not reach them costs only a reassembly.
+    import rfmwrapper
+    # The solar line spectrum is always on; a
+    # missing atlas fails here, before any cache lookup or RFM run.
+    atlas = locate_solar_spectrum()
+    cache_key = _reference_cache_key(
+        window, geometry, retrieval, model, params,
+        extra=(plume_temp_nodes_for(geometry, step=model.plume_temp_step),
+               AERO_R0_NODES, node_elevations(geometry.min_elev),
+               f"slant-schema{_SLANT_SCHEMA}", f"rfmwrapper{rfmwrapper.__version__}",
+               f"solar-atlas{atlas_digest(atlas)}"),
+    )
+    cache_file = cache_dir / f"reference_{cache_key[:16]}.pkl"
+    cached = load_cached_reference(cache_file, recompute, window.label)
+    if cached is not None:
+        return cached
 
     wn_start = window.wn_start - model.model_padding
     wn_stop  = window.wn_stop  + model.model_padding
@@ -166,34 +131,21 @@ def build_solar_reference(
     )
 
     # ------------------------------------------------------------------
-    # Atmospheric gases: vertical OD + total column (targets)
+    # Ambient gases: slant OD tables against elevation
     # ------------------------------------------------------------------
-    atm_gas_od:      dict[str, np.ndarray] = {}
-    atm_gas_od_cont: dict[str, np.ndarray] = {}
-    atm_gas_refcol:  dict[str, float]      = {}
+    nodes = node_elevations(geometry.min_elev)
+    slant_tables: dict[str, SlantODTable] = {}
     wn_out = None
     for gas in window.atm_gases:
-        wn_out, od = _vertical_gas_od(
-            atm, gas, geometry.obs_height, wn_start, wn_stop, nperwn
+        table = SlantODTable.load_or_compute(
+            cache_dir, recompute,
+            gas=gas, atm_path=Path(geometry.atm_path), h_obs=geometry.obs_height,
+            wn_start=wn_start, wn_stop=wn_stop, nperwn=nperwn, nodes=nodes,
+            continuum=gas in window.continuum_gases,
+            slant_path=geometry.slant_path,
         )
-        atm_gas_od[gas]     = od
-        atm_gas_refcol[gas] = _vertical_total_column(atm, gas, geometry.obs_height)
-
-        # Continuum gases (H2O): the self-continuum scales as column², so a
-        # single linear OD is wrong away from the a priori.  A second RFM run
-        # at scaling=2 lets us split the OD exactly into a linear part A
-        # (lines + foreign continuum, ∝ column) and a quadratic self-continuum
-        # part B (∝ column²):
-        #     OD(1) = A + B ,  OD(2) = 2A + 4B  ⇒  B = (OD(2) − 2·OD(1)) / 2 .
-        # The forward then applies OD(s) = s·od + (s²−s)·B (exact).  Validated:
-        # against direct RFM, linear-scaling continuum error reached tens of %
-        # at s=0.5/2.0; this removes it.
-        if gas in window.continuum_gases:
-            _, od2 = _vertical_gas_od(
-                atm, gas, geometry.obs_height, wn_start, wn_stop, nperwn,
-                scaling=2.0,
-            )
-            atm_gas_od_cont[gas] = 0.5 * (od2 - 2.0 * od)
+        slant_tables[gas] = table
+        wn_out = table.wn
 
     if wn_out is None:
         # No atmospheric gases — synthesise the model grid
@@ -204,6 +156,7 @@ def build_solar_reference(
     # ------------------------------------------------------------------
     gas_luts:  dict[str, GasLUT]     = {}
     aero_luts: dict[str, AerosolLUT] = {}
+    plume_temp: float | None = None
 
     if window.plume_gases or window.plume_aero:
         plume_thickness = geometry.plume_thickness or 0.5
@@ -222,7 +175,19 @@ def build_solar_reference(
                 f"is unknown. A plume near equilibrium takes the profile "
                 f"temperature at its altitude: set plume_height (or plume_temp)."
             )
-        plume_pres = 1013.0
+        # Pressure from the profile at the plume's height, as emission does
+        # (it was hard-coded at 1013 mbar): it sets
+        # the pressure broadening in the plume tables, not the column.
+        # Without a plume_height (an explicit plume_temp alone) the plume is
+        # taken at the observer.
+        plume_alt = (geometry.plume_height if geometry.plume_height is not None
+                     else geometry.obs_height)
+        plume_pres = float(np.interp(plume_alt, np.asarray(atm["HGT"], dtype=float),
+                                     np.asarray(atm["PRE"], dtype=float)))
+        logger.info("Solar plume at %.2f km: %.2f K, %.1f mbar (%s)",
+                    plume_alt, plume_temp, plume_pres,
+                    "plume_temp set" if geometry.plume_temp is not None
+                    else "ambient from the profile")
 
         for species in window.plume_gases:
             if species in params:
@@ -258,14 +223,21 @@ def build_solar_reference(
                     cache_dir=cache_dir, recompute=recompute,
                 )
 
+    wn_atlas, t_atlas = read_solar_spectrum(atlas)
+    solar_t = solar_transmittance_on_grid(wn_atlas + geometry.solar_shift,
+                                          t_atlas, wn_out)
+    logger.info("Solar lines from '%s': deepest %.1f%% in the model grid of '%s'",
+                atlas.name, 100 * (1 - solar_t.min()), window.label)
+
     ref = Reference(
         wn=wn_out,
         gas_luts=gas_luts,
         aero_luts=aero_luts,
         geometry_type=GeometryType.SOLAR,
-        atm_gas_od=atm_gas_od,
-        atm_gas_od_cont=atm_gas_od_cont,
-        atm_gas_refcol=atm_gas_refcol,
+        slant_tables=slant_tables,
+        plume_temp=plume_temp,
+        solar_transmittance=solar_t,
     )
+    _save_reference(ref, cache_file)
     logger.info("✓ Solar Reference for '%s' built", window.label)
     return ref

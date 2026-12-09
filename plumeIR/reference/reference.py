@@ -72,34 +72,24 @@ class Reference:
         top of ``H2O_sc``.  Currently the distal O3 term (see
         ``standards.EMISSION_DISTAL_GASES``).  Applied additively in OD space.
     plume_temp : float or None
-        Emission only.  Plume temperature actually used [K] — the geometry's
+        Emission and solar.  Plume temperature actually used [K] — the geometry's
         value, or ambient from the profile at ``plume_height`` when that was
         left unset.  Resolved here because this is where the atmosphere is
         read; config objects do no file I/O.
     L_clear : np.ndarray or None
         Emission geometry only: clear-sky radiance (full atmosphere, no
         plume) on the model grid, for difference mode.  ``None`` otherwise.
-    atm_gas_od : dict[str, np.ndarray]
-        Solar geometry only: vertical optical depth per atmospheric gas at
-        the a priori column (``scaling=1``), shape ``(n_wn,)`` each.  For a
-        gas with ``atm_gas_od_cont`` the forward applies
-        ``OD = airmass · (s·atm_gas_od[gas] + (s²−s)·atm_gas_od_cont[gas])``;
-        otherwise the plain linear ``OD = airmass · s · atm_gas_od[gas]``.
-    atm_gas_od_cont : dict[str, np.ndarray]
-        Solar geometry only: the **self-continuum** component ``B`` of the
-        vertical OD for continuum gases (H2O), shape ``(n_wn,)`` each.  Stored
-        only for gases in the window's ``continuum_gases``.  Because the
-        self-continuum scales as column² while lines (and the foreign
-        continuum) scale linearly, the per-wavenumber OD is exactly
-        ``OD(s) = s·A + s²·B`` with ``A = atm_gas_od − B``; storing ``B`` lets
-        the forward apply ``s·atm_gas_od + (s²−s)·B`` (exact, reduces to
-        linear when ``B = 0``).  Absent ⇒ plain linear column scaling.
-    atm_gas_refcol : dict[str, float]
-        Solar geometry only: vertical total column [molec/cm²] per atmospheric
-        gas at the a priori profile.  Used to convert the retrieved scaling to
-        an absolute column → Xgas.  The retrieved column is ``scaling·refcol``
-        regardless of the continuum split (column ∝ scaling; the quadratic
-        term is an optical-depth effect, not a molecule-count effect).
+    slant_tables : dict[str, SlantODTable]
+        Solar geometry only: one slant optical-depth table per ambient gas
+        (:mod:`plumeIR.reference.slant_table`), queried at each spectrum's
+        true solar elevation; it also holds the gas's a priori slant and
+        vertical columns.  Replaced the vertical ``atm_gas_od``,
+        ``atm_gas_od_cont`` and ``atm_gas_refcol`` (2026-11-30, schema 5).
+    solar_transmittance : np.ndarray or None
+        Solar geometry only: the solar line spectrum averaged onto ``wn``
+        (:mod:`plumeIR.reference.solar_spectrum`; always set by
+        ``build_solar_reference``), multiplied into the transmittance before
+        the instrument line shape.  ``None`` elsewhere (schema 6).
     """
     wn:              np.ndarray
     gas_luts:        dict[str, GasLUT]     = field(default_factory=dict)
@@ -110,9 +100,8 @@ class Reference:
     L_clear:         np.ndarray | None      = None
     plume_temp:      float | None           = None
     atm_layer_gas_od: dict                 = field(default_factory=dict)
-    atm_gas_od:      dict                  = field(default_factory=dict)
-    atm_gas_od_cont: dict                  = field(default_factory=dict)
-    atm_gas_refcol:  dict                  = field(default_factory=dict)
+    slant_tables:    dict                  = field(default_factory=dict)
+    solar_transmittance: np.ndarray | None = None
 
 
 # =============================================================================
@@ -318,7 +307,11 @@ def _resolve_cache_dir(cache_dir: Path | None, model: ModelConfig) -> Path:
 #:   4  config dataclasses moved from ``plumeIR.parameters.geometry`` to
 #:      ``plumeIR.config.objects`` (2026-11-10): older pickles name a module
 #:      that no longer exists and cannot be loaded
-_REFERENCE_SCHEMA_VERSION: int = 4
+#:   5  solar: ``slant_tables`` replace the vertical ``atm_gas_od``,
+#:      ``atm_gas_od_cont`` and ``atm_gas_refcol`` (2026-11-30)
+#:   6: ``solar_transmittance`` (solar line spectrum on the model grid,
+#:      2026-12-02)
+_REFERENCE_SCHEMA_VERSION: int = 6
 
 
 def _file_digest(path: Path) -> bytes:

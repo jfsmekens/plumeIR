@@ -7,9 +7,9 @@ resolution, float32), its hulls, the raw beam and the background in the
 opaque bands (layer), the registration's sub-band lags, the reference the
 registration correlated with, and the bands involved.  Smooth arrays live on
 a coarse grid (``products.COARSE_STEP``, 2 cm⁻¹), so the file stays a few
-tens of MB for a 418-spectrum layer run.
+tens of MB for a 418-spectrum layer series.
 
-Written by the run folder (:mod:`plumeIR.output`), read by
+Written by the results folder (:mod:`plumeIR.output`), read by
 :func:`read_preprocess_archive` for the plots (:mod:`plumeIR.plotting.preprocess`)
 and a GUI.
 """
@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from plumeIR.exceptions import RunFolderError
+from plumeIR.exceptions import ResultsFolderError
 
 ARCHIVE_NAME = "preprocess.npz"
 TABLE_NAME = "preprocess.csv"
@@ -32,7 +32,7 @@ ARCHIVE_FORMAT = 1
 
 
 def write_preprocess_archive(report, spectra, windows: dict, geometry: str,
-                             run_dir: Path) -> Path | None:
+                             results_dir: Path) -> Path | None:
     """
     Write ``preprocess.npz``.
 
@@ -47,7 +47,7 @@ def write_preprocess_archive(report, spectra, windows: dict, geometry: str,
         ``FitWindowConfig`` per label (their ranges are drawn on the plots).
     geometry : str
         ``'layer'``, ``'emission'`` or ``'solar'``.
-    run_dir : Path
+    results_dir : Path
 
     Returns
     -------
@@ -106,8 +106,8 @@ def write_preprocess_archive(report, spectra, windows: dict, geometry: str,
         rel = report.relative.reindex(report.table["spectrum_id"])
         for col in ("f", "dT", "rms"):
             arrays[f"relative_{col}"] = rel[col].to_numpy(float)
-    path = Path(run_dir) / ARCHIVE_NAME
-    tmp = Path(run_dir) / (ARCHIVE_NAME + ".part")
+    path = Path(results_dir) / ARCHIVE_NAME
+    tmp = Path(results_dir) / (ARCHIVE_NAME + ".part")
     with open(tmp, "wb") as fh:
         np.savez_compressed(fh, **arrays)
     os.replace(tmp, path)
@@ -117,7 +117,7 @@ def write_preprocess_archive(report, spectra, windows: dict, geometry: str,
 @dataclass
 class PreprocessArchive:
     """
-    A run's preprocessing, read from its folder.
+    The preprocessing of a series, read from its results folder.
 
     Attributes
     ----------
@@ -185,25 +185,25 @@ class PreprocessArchive:
                             index=pd.Index(self.spectrum_ids, name="spectrum_id"))
 
 
-def read_preprocess_archive(run_dir: str | Path) -> PreprocessArchive:
+def read_preprocess_archive(results_dir: str | Path) -> PreprocessArchive:
     """
-    Read a run folder's ``preprocess.npz`` and ``preprocess.csv``.
+    Read a results folder's ``preprocess.npz`` and ``preprocess.csv``.
 
     Raises
     ------
-    RunFolderError
+    ResultsFolderError
         If either file is missing or of an unknown layout.
     """
-    run_dir = Path(run_dir).expanduser()
-    path, table = run_dir / ARCHIVE_NAME, run_dir / TABLE_NAME
+    results_dir = Path(results_dir).expanduser()
+    path, table = results_dir / ARCHIVE_NAME, results_dir / TABLE_NAME
     if not path.is_file() or not table.is_file():
-        raise RunFolderError(f"{run_dir} has no {ARCHIVE_NAME} / {TABLE_NAME}: the run "
+        raise ResultsFolderError(f"{results_dir} has no {ARCHIVE_NAME} / {TABLE_NAME}: the run "
                              f"wrote no whole-spectrum preprocessing")
     with np.load(path, allow_pickle=False) as npz:
         arrays = {k: npz[k] for k in npz.files}
     version = int(arrays.get("format", -1))
     if version != ARCHIVE_FORMAT:
-        raise RunFolderError(f"{path}: layout version {version}, this plumeIR reads "
+        raise ResultsFolderError(f"{path}: layout version {version}, this plumeIR reads "
                              f"version {ARCHIVE_FORMAT}")
     t = pd.read_csv(table).set_index("spectrum_id")
     t = t.reindex([str(s) for s in arrays["spectrum_id"]])

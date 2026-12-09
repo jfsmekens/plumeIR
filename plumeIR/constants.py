@@ -60,7 +60,7 @@ AEROSOL_SPECIES: set[str] = set(_species.aerosols())
 
 POSSIBLE_AEROSOLS: list[str] = sorted(AEROSOL_SPECIES)
 
-#: Former aerosol names (until 2026-11-17), read from old configs and run
+#: Former aerosol names (until 2026-11-17), read from old configs and results
 #: folders with a warning.  Acid aerosols are binary solutions (acid + water),
 #: named ``<ACID>_aq`` so that a name is never both a gas and an aerosol:
 #: ``HNO3`` was both, and ``H2SO4`` also exists as a (short-lived) gas.
@@ -69,8 +69,8 @@ LEGACY_AEROSOL_NAMES: dict[str, str] = {"H2SO4": "H2SO4_aq", "HNO3": "HNO3_aq"}
 #: Former parameter names (renamed 2026-11-19, developer): plume quantities are
 #: named ``plume...`` in every geometry, and the shift is ``shift`` (its flag
 #: stays ``fit_shift``).  Old configs (``targets``, ``sigma_prior_<param>``)
-#: and old run folders (``results_long.csv``, ``fits.npz``) are read with the
-#: new names; ``docs/WINDOW_CONTROLS.md`` section 6.
+#: and old results folders (``results_long.csv``, ``fits.npz``) are read with the
+#: new names.
 LEGACY_PARAMETER_NAMES: dict[str, str] = {
     "gas_temp":  "plume_temp",
     "gasE_temp": "plumeE_temp",
@@ -387,6 +387,7 @@ PRETTY_NAMES: dict[str, str] = {
     "R2":          r"$R^2$",
     "RMSE":        "RMS error",
     "source_temp": r"$T_{source}$",
+    "atm_temp":    r"$T_{atm}$",
     "plume_temp":    r"$T_{plume}$",
     "plumeE_temp":   r"$T_{plume}(E)$",
     "E_frac":      r"$X_{\varepsilon}$",

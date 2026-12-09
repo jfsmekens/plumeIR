@@ -5,7 +5,7 @@ builds its references with (through rfmwrapper).
 RFM has no published licence and is not redistributable: its author,
 Anu Dudhia (University of Oxford), supplies it by email request.  A first run
 would otherwise fail deep inside a reference build, so the command line calls
-:func:`require_rfm` before it creates a run folder, and fails with the steps
+:func:`require_rfm` before it creates a results folder, and fails with the steps
 to obtain and configure RFM.  A GUI or script can call it the same way.
 
 Reference: Dudhia, A. (2017).  The Reference Forward Model (RFM).  J. Quant.

@@ -257,6 +257,21 @@ class ForwardModel(ABC):
         """
         return None
 
+    def column_references(self) -> dict:
+        """
+        Per-spectrum column conversions, by parameter name.
+
+        Empty for geometries whose column-scaling parameters convert through
+        their fixed ``ref_column`` (layer, emission).  The solar model
+        overrides it: its ambient references depend on the spectrum's
+        elevation, and it gives vertical columns and airmasses.
+
+        Returns
+        -------
+        dict of str -> plumeIR.retrieval.results.ColumnReference
+        """
+        return {}
+
     def _polynomial_continuum(self, params: np.ndarray,
                               factor: np.ndarray | float = 1.0) -> np.ndarray:
         """``factor × polynomial`` on the measurement grid, shifted and offset."""

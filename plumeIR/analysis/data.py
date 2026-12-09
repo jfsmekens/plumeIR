@@ -1,13 +1,13 @@
 """
-Gas columns of one or more runs, arranged for composition analysis.
+Gas columns of one or more series, arranged for composition analysis.
 
 A :class:`CompositionTable` holds, per spectrum and per target gas, the
 fitted slant column and its error (from the window where the gas is the
 declared target), a background with its error, and a quality mask, with the
-acquisition time, the run it came from and the contiguous acquisition
+acquisition time, the series it came from and the contiguous acquisition
 segment (a gap in time starts a new one, so no moving window spans a night).
-Nothing here refits or reads spectra: it is built from a run's results table
-and config, and several runs stack into one table (comparing runs and days).
+Nothing here refits or reads spectra: it is built from a results table
+and config, and several series stack into one table (comparing series and days).
 
 Background, chosen per gas by class, overridable:
 
@@ -18,16 +18,22 @@ Background, chosen per gas by class, overridable:
               emission geometry, whose ambient gases are separate layers
     ambient   background VMR × path × air density (layer): CO2, CO, CH4,
               and H2O when a relative humidity is given
-    fitted    the run's own ambient parameter of a gas fitted in both roles
+    fitted    the fit's own ambient parameter of a gas fitted in both roles
               (``{GAS}_atm``), per spectrum
     quantile  a low quantile of the gas over each acquisition segment, for
               data with plume-free moments
+    xgas      solar ambient gases: the Xgas background in time from the
+              out-of-plume spectra, as a slant column
+              (:func:`plumeIR.analysis.xgas.apply_xgas`; never a
+              class default, set after the table is built)
 
 Defaults by class (developer, 2026-11-16): layer, ``ambient`` for gases
 with a background VMR (``standards.BACKGROUND_VMR``, ``*PLOT
 background_<gas>``, H2O with ``*PLOT rh``), ``zero`` otherwise and for the
-plume part of a dual gas; emission, ``zero``; solar (total columns),
-``none``.
+plume part of a dual gas; emission, ``zero``; solar, ``zero`` for a plume
+part (a plume gas's slant column, or the plume part of a dual gas, has no
+ambient air in it) and ``none`` for an ambient gas (a total column; its
+background in time is the ``xgas`` strategy, added 2026-12-02 with X2).
 
 The intercept of a ratio regression is not the background once a second
 source contributes (a steady HCl-rich source shows as an intercept), which is
@@ -35,10 +41,10 @@ why the background here is a chosen input, never a fitted intercept.
 
 Error correlation (2026-11-18): two species fitted
 in one window have correlated errors, through the fit covariance (on the
-emission validation run H2SO4_aq and ASH at a median −0.71).  Built with the run's stored fits
+emission validation series H2SO4_aq and ASH at a median −0.71).  Built with the stored fits
 (``fits.npz`` format 2), the table carries that correlation per spectrum
 (:meth:`CompositionTable.error_correlation`); species from different
-windows, and runs stored without covariances, are independent (0).
+windows, and results folders stored without covariances, are independent (0).
 """
 
 from __future__ import annotations
@@ -62,7 +68,8 @@ from plumeIR.units import molec_cm2_to_g_m2, rh_to_vmr, vmr_to_scd
 
 logger = logging.getLogger(__name__)
 
-BACKGROUND_STRATEGIES: tuple[str, ...] = ("none", "zero", "ambient", "fitted", "quantile")
+BACKGROUND_STRATEGIES: tuple[str, ...] = ("none", "zero", "ambient", "fitted", "quantile",
+                                          "xgas")
 
 #: Quantile and the fewest valid points per segment for ``quantile``.
 BACKGROUND_QUANTILE, QUANTILE_MIN_POINTS = 0.05, 20
@@ -146,8 +153,13 @@ def mass_factor(species: str) -> float:
 
 
 def default_strategy(species: str, geometry, dual: set[str], background_vmr: dict | None,
-                     rh: float | None) -> str:
-    """The background strategy of ``species`` by gas class (module docstring)."""
+                     rh: float | None, plume: bool = False) -> str:
+    """
+    The background strategy of ``species`` by gas class (module docstring).
+
+    ``plume`` says the target is a plume part (a plume gas, or the plume
+    part of a dual gas); it decides the solar case only.
+    """
     if species in POSSIBLE_AEROSOLS:      # no aerosol in ambient air at these columns
         return "zero" if isinstance(geometry, (LayerGeometry, EmissionGeometry)) else "none"
     if isinstance(geometry, LayerGeometry):
@@ -157,13 +169,13 @@ def default_strategy(species: str, geometry, dual: set[str], background_vmr: dic
             else "zero"
     if isinstance(geometry, EmissionGeometry):
         return "zero"
-    return "none"
+    return "zero" if plume else "none"
 
 
 @dataclass(frozen=True)
 class CompositionTable:
     """
-    Per-spectrum gas columns of one or more runs, with backgrounds.
+    Per-spectrum gas columns of one or more series, with backgrounds.
 
     All frames are indexed by position ``0 … n−1`` in time order, with one
     column per gas.
@@ -172,10 +184,10 @@ class CompositionTable:
     ----------
     time : pandas.DatetimeIndex
         Acquisition time of each spectrum (NaT where unknown).
-    spectrum_id, run : np.ndarray of str
-        Spectrum identifier and run label.
+    spectrum_id, series : np.ndarray of str
+        Spectrum identifier and series label.
     segment : np.ndarray of int
-        Contiguous acquisition segment: a new one at each run and at each gap.
+        Contiguous acquisition segment: a new one at each series and at each gap.
     raw, error : pandas.DataFrame
         Fitted slant column and its 1σ error [molec cm⁻²].
     background, background_error : pandas.DataFrame
@@ -186,7 +198,7 @@ class CompositionTable:
     strategy : dict
         Background strategy per gas.
     window : dict
-        Target window per gas (provenance); per run when they differ.
+        Target window per gas (provenance); per series when they differ.
     correlation : dict
         Per-spectrum correlation of the fit errors of two quantities fitted
         in the same window, keyed by the sorted pair: a species, or a
@@ -195,7 +207,7 @@ class CompositionTable:
     """
     time:             pd.DatetimeIndex
     spectrum_id:      np.ndarray
-    run:              np.ndarray
+    series:           np.ndarray
     segment:          np.ndarray
     raw:              pd.DataFrame = field(repr=False)
     error:            pd.DataFrame = field(repr=False)
@@ -339,10 +351,10 @@ class CompositionTable:
     @staticmethod
     def concat(tables: list["CompositionTable"]) -> "CompositionTable":
         """
-        Stack tables (several runs or days) in time order.
+        Stack tables (several series or days) in time order.
 
-        Segments are renumbered so a run boundary always starts a new one.
-        Gases missing from a run are NaN and invalid there.
+        Segments are renumbered so a series boundary always starts a new one.
+        Gases missing from a series are NaN and invalid there.
         """
         if not tables:
             raise PlumeIRError("no tables to stack")
@@ -352,7 +364,7 @@ class CompositionTable:
         valid = pd.concat([t.valid for t in tables], ignore_index=True).fillna(False).astype(bool)
         time = pd.DatetimeIndex(np.concatenate([t.time.to_numpy() for t in tables]))
         sid = np.concatenate([t.spectrum_id for t in tables])
-        run = np.concatenate([t.run for t in tables])
+        series = np.concatenate([t.series for t in tables])
         seg, offset = [], 0
         for t in tables:
             seg.append(t.segment + offset)
@@ -367,13 +379,13 @@ class CompositionTable:
         for t in tables:
             for g, s in t.strategy.items():
                 if strategy.setdefault(g, s) != s:
-                    logger.warning("%s: background strategy differs between runs "
-                                   "(%s, %s); each run keeps its own", g, strategy[g], s)
+                    logger.warning("%s: background strategy differs between series "
+                                   "(%s, %s); each series keeps its own", g, strategy[g], s)
             for g, w in t.window.items():
                 window.setdefault(g, w)
         pick = lambda df: df.iloc[order].reset_index(drop=True)  # noqa: E731
         return CompositionTable(
-            time=time[order], spectrum_id=sid[order], run=run[order], segment=segment[order],
+            time=time[order], spectrum_id=sid[order], series=series[order], segment=segment[order],
             raw=pick(frames["raw"]), error=pick(frames["error"]),
             background=pick(frames["background"]),
             background_error=pick(frames["background_error"]),
@@ -381,7 +393,7 @@ class CompositionTable:
             correlation=correlation)
 
 
-def _segments(time: pd.DatetimeIndex, gap: float | None) -> np.ndarray:
+def time_segments(time: pd.DatetimeIndex, gap: float | None) -> np.ndarray:
     """Segment number per spectrum: a new segment after each gap [s]."""
     if len(time) < 2 or time.isna().any():
         return np.zeros(len(time), dtype=int)
@@ -394,25 +406,25 @@ def composition_table(
     results,
     config: dict,
     *,
-    run: str = "",
+    series: str = "",
     background: dict | None = None,
     min_r2: float | None = None,
     gap: float | None = None,
     fits=None,
 ) -> CompositionTable:
     """
-    Build a :class:`CompositionTable` from a run's results.
+    Build a :class:`CompositionTable` from the results of one series.
 
     Parameters
     ----------
     results : ResultsTable
-        The run's table (``results_long.csv``).
+        The results table (``results_long.csv``).
     config : dict
         The run's typed config objects (``prepare_run``'s setup as a dict, or
-        ``load_run(...).config``): ``'geometry'``, ``'windows'`` (sequence or
+        ``load_results(...).config``): ``'geometry'``, ``'windows'`` (sequence or
         dict of ``FitWindowConfig``) and ``'plot'`` (background VMRs, rh).
-    run : str
-        Label of this run (e.g. the run folder's name).
+    series : str
+        Label of this series (e.g. the results folder's name).
     background : dict or None
         Strategy per gas overriding the class default (``BACKGROUND_STRATEGIES``).
     min_r2 : float or None
@@ -422,9 +434,9 @@ def composition_table(
         Seconds between spectra that start a new segment; ``None`` uses
         ``GAP_FACTOR`` × the median step.
     fits : FitArchive or None
-        The run's stored fits (``load_run(...).fits``), for the error
+        The stored fits (``load_results(...).fits``), for the error
         correlation of species fitted in one window.  Without it, or for a
-        run stored without covariances (``fits.npz`` format 1), every error
+        results folder stored without covariances (``fits.npz`` format 1), every error
         is treated as independent, with a warning where two targets share a
         window.
 
@@ -445,6 +457,7 @@ def composition_table(
     bg_vmr = getattr(plot, "background", None) or {}
     rh = getattr(plot, "rh", None)
     dual = {g for w in windows for g in w.dual_gases if g in w.targets}
+    plume_parts = {g for w in windows for g in w.plume_gases if g in w.targets}
 
     df = results.df
     # Gases [molec cm⁻²] and aerosol mass columns [g m⁻²]; target parameters
@@ -453,7 +466,9 @@ def composition_table(
             & df[COL_SPECIES].isin(list(POSSIBLE_GASES) + list(POSSIBLE_AEROSOLS))]
     gases = list(dict.fromkeys(tg[COL_SPECIES]))
     ids = list(dict.fromkeys(df[COL_SPECTRUM].astype(str)))
-    time = pd.to_datetime(pd.Index(ids), errors="coerce")
+    # ISO 8601 throughout: isoformat() drops the fraction on a whole second,
+    # and an inferred format would turn those stamps into NaT
+    time = pd.to_datetime(pd.Index(ids), errors="coerce", format="ISO8601")
     order = np.argsort(time.to_numpy(), kind="stable") if not time.isna().any() \
         else np.arange(len(ids))
     ids = [ids[i] for i in order]
@@ -481,13 +496,18 @@ def composition_table(
             ok &= np.nan_to_num(per_spectrum(rows, COL_R2).astype(float), nan=-np.inf) >= min_r2
         raw[g], err[g], valid[g] = v, e, ok
 
-    segment = _segments(time, gap)
+    segment = time_segments(time, gap)
     bkg, bkg_err, strategy = {}, {}, {}
     for g in gases:
-        s = (background or {}).get(g) or default_strategy(g, geometry, dual, bg_vmr, rh)
+        s = (background or {}).get(g) or default_strategy(g, geometry, dual, bg_vmr, rh,
+                                                               plume=g in plume_parts)
         if s not in BACKGROUND_STRATEGIES:
             raise PlumeIRError(f"{g}: unknown background strategy {s!r} "
                                f"(choose from {BACKGROUND_STRATEGIES})")
+        if s == "xgas":
+            raise PlumeIRError(f"{g}: the 'xgas' background needs the series' out-of-plume "
+                               f"spectra: build the table, then apply "
+                               f"plumeIR.analysis.xgas.apply_xgas")
         strategy[g] = s
         b, be = np.full(len(ids), np.nan), np.full(len(ids), np.nan)
         if s == "zero":
@@ -518,11 +538,11 @@ def composition_table(
                                         if lowest.sum() > 1 else 0.0)
         bkg[g], bkg_err[g] = b, be
 
-    correlation = _correlations(gases, window, strategy, ids, fits, label=run)
+    correlation = _correlations(gases, window, strategy, ids, fits, label=series)
     frame = lambda d: pd.DataFrame(d, columns=gases)  # noqa: E731
     return CompositionTable(
         time=time, spectrum_id=np.asarray(ids, dtype=str),
-        run=np.full(len(ids), run, dtype=object).astype(str), segment=segment,
+        series=np.full(len(ids), series, dtype=object).astype(str), segment=segment,
         raw=frame(raw), error=frame(err), background=frame(bkg),
         background_error=frame(bkg_err), valid=frame(valid).astype(bool),
         strategy=strategy, window=window, correlation=correlation)
@@ -556,7 +576,7 @@ def _correlations(gases: list[str], window: dict, strategy: dict, ids: list[str]
     if fits is None or not fits.has_covariance:
         shared = sorted({w for (_, w, _), _ in pairs})
         logger.warning("%s: no fit covariances (%s): errors of species fitted in "
-                       "the same window (%s) are treated as independent", label or "run",
+                       "the same window (%s) are treated as independent", label or "series",
                        "no stored fits" if fits is None else "fits.npz format 1",
                        ", ".join(shared))
         return {}

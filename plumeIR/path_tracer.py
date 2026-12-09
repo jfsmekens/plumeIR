@@ -210,7 +210,7 @@ def _vmr_1km(rows: pd.DataFrame) -> pd.Series:
 def tracer_report(table: ResultsTable, windows: dict, params: dict,
                   geometry) -> PathReport | None:
     """
-    The path diagnostic of a finished layer run.
+    The path diagnostic of a finished layer series.
 
     Parameters
     ----------
