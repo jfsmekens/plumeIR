@@ -27,9 +27,14 @@ import dataclasses
 
 import logging
 import multiprocessing as mp
+import os
+import pickle
+import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -45,10 +50,12 @@ from plumeIR.retrieval.results import ResultsTable
 logger = logging.getLogger(__name__)
 
 
-def _seed_polynomial(params, measured: np.ndarray):
+def seed_polynomial(params: ParameterSet, measured: np.ndarray) -> ParameterSet:
     """
     Seed the constant background term ``poly0`` from the measured spectrum's
-    level, returning a new ParameterSet.
+    level, returning a new ParameterSet.  The run does this for every
+    spectrum and window (:func:`fit_windows`); a script fitting a window
+    itself does the same.
 
     The background polynomial is unbounded and carries the continuum in the
     spectrum's native units, so it must start at the right magnitude — ~counts
@@ -78,8 +85,11 @@ def build_backend(method: str, max_nfev: int | None = 4000):
     raise FitError(f"unknown retrieval_method {method!r} (expected 'nlls' or 'oe')")
 
 
-def _spectrum_id(spectrum) -> str:
-    """Stable identifier for a spectrum: timestamp, else filename stem."""
+def spectrum_id(spectrum) -> str:
+    """
+    Stable identifier for a spectrum: its timestamp (ISO), else its file
+    name's stem.  The ``spectrum_id`` column of every results table.
+    """
     ts = getattr(spectrum, "timestamp", None)
     if ts is not None:
         return ts.isoformat()
@@ -113,16 +123,40 @@ def _hold(params: ParameterSet, name: str) -> ParameterSet:
                          for p in params])
 
 
-def _fit_spectrum(spectrum, *, references, params, windows, geometry,
-                  retrieval, backend, sigma, seeds=None) -> list[FitResult]:
+def fit_windows(spectrum, *, references, params, windows, geometry,
+                retrieval, backend, sigma=None, seeds=None) -> list[FitResult]:
     """
-    Fit every window for one spectrum; returns one FitResult per window.
+    Fit every window of one spectrum, in window order: the run's
+    per-spectrum step.
 
-    ``seeds`` (window label → values dict, for update_params warm-starting)
-    pre-loads the varied parameters from a previous spectrum's fit; ``poly0`` is
-    always re-seeded from *this* spectrum's continuum afterwards.
+    Windows are fitted in order because a window may take a temperature or a
+    shift from an earlier one (``plume_temp_from``, ``atm_temp_from``,
+    ``shift_from``).  :func:`plumeIR.series.prepare.fit_spectrum` calls it
+    with a prepared run's objects.
+
+    Parameters
+    ----------
+    spectrum : Spectrum
+        Fitted as given (no preprocessing is applied here).
+    references, params, windows : dict
+        By window label: ``Reference``, ``ParameterSet``, ``FitWindowConfig``.
+    geometry, retrieval
+        The run's geometry and ``Retrieval``.
+    backend
+        From :func:`build_backend`.
+    sigma : np.ndarray, float or None
+        Measurement 1σ (used by OE; weights NLLS).
+    seeds : dict or None
+        Window label → values dict, for ``update_params`` warm-starting:
+        pre-loads the varied parameters from a previous spectrum's fit;
+        ``poly0`` is always re-seeded from *this* spectrum's continuum.
+
+    Returns
+    -------
+    list of FitResult
+        One per window.
     """
-    sid = _spectrum_id(spectrum)
+    sid = spectrum_id(spectrum)
     out: list[FitResult] = []
     done: dict[str, FitResult] = {}
     for label, window in windows.items():
@@ -135,7 +169,7 @@ def _fit_spectrum(spectrum, *, references, params, windows, geometry,
         base = _staged_shift(base, window, done, sid)
         base = _measured_dt_prox(base, spectrum, geometry, references[label], sid)
         trimmed = spectrum.trim(window.wn_start, window.wn_stop)
-        pset = _seed_polynomial(base, trimmed.y)            # per-spectrum poly0
+        pset = seed_polynomial(base, trimmed.y)            # per-spectrum poly0
         extra = _solar_kwargs(spectrum, geometry, sid)
         nfev_first = 0
         if getattr(retrieval, "stage_fov", False) and "fov" in pset.varied_names():
@@ -326,8 +360,11 @@ def _staged_shift(base: ParameterSet, window: FitWindowConfig,
 _WORKER: dict = {}
 
 
-def _init_worker(references, params, windows, geometry, retrieval, method,
-                 sigma, max_nfev) -> None:
+def _init_worker(state_file: str) -> None:
+    """Load the run's objects in a worker, from the file the parent wrote."""
+    with open(state_file, "rb") as fh:
+        (references, params, windows, geometry, retrieval, method,
+         sigma, max_nfev) = pickle.load(fh)
     _WORKER.clear()
     _WORKER.update(
         references=references, params=params, windows=windows,
@@ -337,7 +374,7 @@ def _init_worker(references, params, windows, geometry, retrieval, method,
 
 
 def _worker_fit(spectrum) -> list[FitResult]:
-    return _fit_spectrum(spectrum, **_WORKER)
+    return fit_windows(spectrum, **_WORKER)
 
 
 @dataclass(frozen=True)
@@ -373,17 +410,39 @@ def _iter_parallel(spectra: Sequence, n_workers: int | None,
     so it is released however the consumer leaves: exhausted, ``close()``-d,
     garbage-collected or by an exception.  On an early stop, queued spectra are
     cancelled and only those already handed to a worker run to completion.
+
+    The run's objects (references above all, often tens of MB) reach the
+    workers through a temporary file, not as the pool's ``initargs``: those
+    are written into a pipe the parent itself holds open, so a worker that
+    dies while starting (a script without the ``__main__`` guard) left the
+    parent blocked on a full pipe for ever.  With a file the parent gets
+    ``BrokenProcessPool`` and raises a ``FitError`` that says so.
     """
-    pool = ProcessPoolExecutor(
-        max_workers=n_workers, mp_context=mp.get_context("spawn"),
-        initializer=_init_worker, initargs=initargs,
-    )
+    fd, state_file = tempfile.mkstemp(prefix="plumeIR_workers_", suffix=".pkl")
     try:
-        futures = {pool.submit(_worker_fit, s): i for i, s in enumerate(spectra)}
-        for fut in as_completed(futures):
-            yield futures[fut], fut.result()
+        with os.fdopen(fd, "wb") as fh:
+            pickle.dump(initargs, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        pool = ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=mp.get_context("spawn"),
+            initializer=_init_worker, initargs=(state_file,),
+        )
+        try:
+            futures = {pool.submit(_worker_fit, s): i for i, s in enumerate(spectra)}
+            for fut in as_completed(futures):
+                try:
+                    fits = fut.result()
+                except BrokenProcessPool as exc:
+                    raise FitError(
+                        "A worker process of the parallel run stopped (see the error "
+                        "printed above). If it stopped while starting: from a script, "
+                        "the run must be started under 'if __name__ == \"__main__\":', "
+                        "since macOS and Windows start workers by re-importing the "
+                        "script") from exc
+                yield futures[fut], fits
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        Path(state_file).unlink(missing_ok=True)
 
 
 def iter_retrieval(
@@ -497,7 +556,7 @@ def _stream(spectra, references, params, windows, geometry, retrieval, *,
             backend = build_backend(method, max_nfev)
             seeds: dict = {}                   # window label → last good fit values
             for i, spectrum in enumerate(spectra):
-                fits = _fit_spectrum(
+                fits = fit_windows(
                     spectrum, references=references, params=params,
                     windows=windows, geometry=geometry, retrieval=retrieval,
                     backend=backend, sigma=sigma,

@@ -17,8 +17,8 @@ Clients (the command line, a GUI) use it in three steps:
 
 A client stops a run by no longer reading the stream and closing it; the worker
 pool is shut down (``plumeIR.retrieval.run.iter_retrieval``).
-:func:`run_from_config` is the three steps for a client that wants only the
-final table.
+:func:`plumeIR.series.run.run` is the whole run, with the results folder
+(``run_from_config`` was removed on 2026-12-10: ``run(config, save=False)``).
 
 The reference build is the only RFM/mieEODG step and runs once per window
 (cached and content-addressed); fitting is pure NumPy and parallelises across
@@ -36,21 +36,96 @@ from pathlib import Path
 from plumeIR.atmosphere import ProfileRecord, prepare_profile
 from plumeIR.atmosphere.column import DryAirColumn, dry_air_column
 from plumeIR.preprocess.products import PreprocessReport, preprocess_products
-from plumeIR.config.builder import build_from_config, resolve_plume_temp
+from plumeIR.config.builder import build_from_config, build_from_raw, resolve_plume_temp
+from plumeIR.config.parser import read_config
+from plumeIR.config.paths import resolve_config_paths
 from plumeIR.config.objects import PlotConfig, PreprocessConfig, SolarGeometry
 from plumeIR.preprocess.sun import observe_sun
 from plumeIR.preprocess.sun_fraction import SunFractions, measure_sun_fraction
 from plumeIR.ephemeris import visible_range
-from plumeIR.exceptions import PlumeIRError
+from plumeIR.exceptions import ConfigError, PlumeIRError
 from plumeIR.preprocess import preprocess_spectra
 from plumeIR.reference import build_reference_for
 from plumeIR.reference.reference import _resolve_cache_dir
 from plumeIR.retrieval import ResultsTable
-from plumeIR.retrieval.run import SpectrumFits, _spectrum_id, collect_results, iter_retrieval
+from plumeIR.retrieval.results import FitResult
+from plumeIR.retrieval.run import SpectrumFits, spectrum_id, collect_results, iter_retrieval
 from plumeIR.spectra import explain_no_spectra, load_spectra
 from plumeIR.spectra.spectrum import resolve_instrument_ils
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """
+    A run's config, read and validated once.
+
+    Attributes
+    ----------
+    raw : dict
+        As :func:`~plumeIR.config.parser.read_config` gives it, paths
+        resolved: what ``config.ini`` is written from.
+    built : dict
+        The config objects (:func:`~plumeIR.config.builder.build_from_raw`).
+    path : Path or None
+        The config file, or ``None`` for a config given as a dict.
+    """
+    raw:   dict
+    built: dict
+    path:  Path | None = None
+
+    @property
+    def name(self) -> str:
+        """Stem of the results folder's name: the config file's stem."""
+        return self.path.stem if self.path is not None else "series"
+
+
+def build_config(config: str | Path | dict | RunConfig,
+                 base_dir: str | Path | None = None) -> RunConfig:
+    """
+    Read and validate a run's config, for :func:`plumeIR.series.run.run`,
+    :func:`~plumeIR.series.run.start_run` and :func:`prepare_run`.
+
+    A config needs no file: a dict in :func:`~plumeIR.config.parser.read_config`'s
+    layout is validated here, so its errors come before anything runs.
+
+    Parameters
+    ----------
+    config : str, Path, dict or RunConfig
+        A config file, or a dict in the layout of
+        :func:`~plumeIR.config.parser.read_config` (sections ``'DATA'``,
+        ``'GEOMETRY'``, ... and ``'fits'``), or a ``RunConfig`` (returned
+        as it is).
+    base_dir : str, Path or None
+        For a dict: the directory relative paths are resolved against; the
+        working directory if ``None``.
+
+    Returns
+    -------
+    RunConfig
+        The config as read (``raw``, written to ``config.ini``) and as built.
+
+    Raises
+    ------
+    ConfigError
+        If the file is missing, or the config does not validate.
+    """
+    if isinstance(config, RunConfig):
+        return config
+    if isinstance(config, dict):
+        if "windows" in config and "fits" not in config:
+            raise ConfigError("give the config as a file or as read_config's dict, not "
+                              "already built objects: a results folder keeps the config "
+                              "it ran")
+        base = Path(base_dir) if base_dir is not None else Path.cwd()
+        raw = resolve_config_paths(config, base)
+        return RunConfig(raw=raw, built=build_from_raw(raw, base_dir=base))
+    path = Path(config).expanduser().resolve()
+    if not path.is_file():
+        raise ConfigError(f"Config file not found: {path}")
+    raw = resolve_config_paths(read_config(path), path.parent)
+    return RunConfig(raw=raw, built=build_from_raw(raw, base_dir=path.parent), path=path)
 
 
 @dataclass(frozen=True)
@@ -161,7 +236,8 @@ def warn_experimental(geometry, retrieval, windows=()) -> None:
                 "expected column", window.label, list(window.dual_gases), parts)
 
 
-def prepare_spectra(cfg: dict) -> tuple[list, list, SunFractions | None]:
+def prepare_spectra(cfg: dict, spectra: list | None = None
+                    ) -> tuple[list, list, SunFractions | None]:
     """
     Load and preprocess the spectra of a config, before anything slow.
 
@@ -169,6 +245,9 @@ def prepare_spectra(cfg: dict) -> tuple[list, list, SunFractions | None]:
     ----------
     cfg : dict
         Built by :func:`~plumeIR.config.builder.build_from_config`.
+    spectra : list of Spectrum or None
+        Spectra already in memory, used instead of the config's data folder
+        (``*DATA``); preprocessed the same way.
 
     Returns
     -------
@@ -183,9 +262,14 @@ def prepare_spectra(cfg: dict) -> tuple[list, list, SunFractions | None]:
         If no spectra are found.
     """
     data, geometry, pre = cfg["data"], cfg["geometry"], cfg["preprocess"]
-    raw = load_spectra(data)
-    if not raw:
-        raise PlumeIRError(explain_no_spectra(data))
+    if spectra is not None:
+        raw = list(spectra)
+        if not raw:
+            raise PlumeIRError("No spectra given")
+    else:
+        raw = load_spectra(data)
+        if not raw:
+            raise PlumeIRError(explain_no_spectra(data))
     spectra = preprocess_spectra(raw, geometry, data, pre)
     fractions = None
     if isinstance(geometry, SolarGeometry):
@@ -201,6 +285,7 @@ def prepare_run(
     *,
     recompute: bool = False,
     cache_dir: str | Path | None = None,
+    spectra: list | None = None,
 ) -> RunSetup:
     """
     Load spectra and build references: every step before fitting.
@@ -211,14 +296,19 @@ def prepare_run(
 
     Parameters
     ----------
-    config : str, Path or dict
-        A config file, or the dict already built from one by
-        :func:`~plumeIR.config.builder.build_from_config` or
+    config : str, Path, dict or RunConfig
+        A config file, a dict in :func:`~plumeIR.config.parser.read_config`'s
+        layout (sections and ``'fits'``), :func:`build_config`'s result, or
+        the config objects already built
+        by :func:`~plumeIR.config.builder.build_from_config` or
         :func:`~plumeIR.config.builder.build_from_raw`.
     recompute : bool
         Ignore cached references and rebuild them.
     cache_dir : str, Path or None
         Reference cache directory (overrides the model/default location).
+    spectra : list of Spectrum or None
+        Spectra already in memory, instead of the config's data folder;
+        preprocessed as loaded ones are.
 
     Returns
     -------
@@ -230,7 +320,14 @@ def prepare_run(
         If no spectra are found (or a subclass, from the config or reference
         steps).
     """
-    cfg = build_from_config(config) if isinstance(config, (str, Path)) else config
+    if isinstance(config, RunConfig):
+        cfg = config.built
+    elif isinstance(config, (str, Path)):
+        cfg = build_from_config(config)
+    elif "fits" in config and "windows" not in config:      # read_config's layout
+        cfg = build_config(config).built
+    else:
+        cfg = config
     data, model, geometry, retrieval = (
         cfg["data"], cfg["model"], cfg["geometry"], cfg["retrieval"]
     )
@@ -238,14 +335,14 @@ def prepare_run(
 
     # Spectra first: a wrong data_dir or file filter fails in seconds, not
     # after minutes of reference building.
-    raw, spectra, fractions = prepare_spectra(cfg)
+    raw, spectra, fractions = prepare_spectra(cfg, spectra)
     if isinstance(geometry, SolarGeometry):
         # Where the sun was (elevation, uncertainty); spectra below min_elev
         # or min_sun_fraction dropped.
-        sun_table = fractions.table([_spectrum_id(s) for s in spectra])
+        sun_table = fractions.table([spectrum_id(s) for s in spectra])
         spectra = observe_sun(spectra, geometry, fractions)
         sun_table["fitted"] = sun_table["spectrum_id"].isin(
-            {_spectrum_id(s) for s in spectra})
+            {spectrum_id(s) for s in spectra})
         kept = {s.filename for s in spectra}
         raw = [r for r in raw if r.filename in kept]
     # The profile adjusted to the day (*GEOMETRY sounding), before anything
@@ -379,46 +476,36 @@ def collect_run(setup: RunSetup, items: Iterable[SpectrumFits]) -> ResultsTable:
                            dry_air=setup.dry_air)
 
 
-def run_from_config(
-    path: str | Path,
-    *,
-    parallel:  bool = False,
-    n_workers: int | None = None,
-    recompute: bool = False,
-    cache_dir: str | Path | None = None,
-    sigma=None,
-    save_csv:  str | Path | None = None,
-) -> ResultsTable:
+def fit_spectrum(spectrum, setup: RunSetup, *, sigma=None) -> dict[str, FitResult]:
     """
-    Run a full retrieval from a config file and return the collected table.
+    Fit one spectrum with a prepared run's references and parameters.
+
+    The run's own per-spectrum step (``retrieval.run.fit_windows``), so a
+    spectrum fitted here gives what the run gives it.
 
     Parameters
     ----------
-    path : str or Path
-        Path to the ``.ini`` config file.
-    parallel : bool
-        Run fits in a spawn process pool across spectra.
-    n_workers : int or None
-        Worker count for the pool.
-    recompute : bool
-        Ignore cached references and rebuild them.
-    cache_dir : str, Path or None
-        Reference cache directory (overrides the model/default location).
+    spectrum : Spectrum
+        Fitted as given.  The spectra of the run, preprocessed, are
+        ``setup.spectra``; a spectrum from elsewhere (a file, an array, a
+        synthetic model) gets no preprocessing (self subtraction, wavenumber
+        registration in ``apply`` mode).
+    setup : RunSetup
+        From :func:`prepare_run`.
     sigma : np.ndarray, float or None
-        Measurement 1σ passed to each fit (used by OE; weights NLLS).
-    save_csv : str, Path or None
-        If given, write the results table to this CSV path.
+        Measurement 1σ (required by OE; weights NLLS).
 
     Returns
     -------
-    ResultsTable
-        One table for the whole run.
+    dict[str, FitResult]
+        By window label, in window order.
+
+    Raises
+    ------
+    FitError
+        For an unknown retrieval method, or OE without ``sigma``.
     """
-    setup = prepare_run(path, recompute=recompute, cache_dir=cache_dir)
-    results = collect_run(
-        setup, stream_run(setup, parallel=parallel, n_workers=n_workers, sigma=sigma)
-    )
-    if save_csv is not None:
-        results.to_csv(save_csv)
-        logger.info("Results written to '%s'", save_csv)
-    return results
+    item = next(iter_retrieval(
+        [spectrum], setup.references, setup.params, setup.windows,
+        setup.geometry, setup.retrieval, sigma=sigma))
+    return {fr.window_label: fr for fr in item.fits}

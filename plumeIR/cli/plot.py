@@ -4,11 +4,13 @@
     plumeIR plot RESULTS_FOLDER list
     plumeIR plot RESULTS_FOLDER ratio  HCl:SO2 [CO:SO2 ...] [options]
     plumeIR plot RESULTS_FOLDER series [SO2 FIT0_shift ...] [options]
+    plumeIR plot RESULTS_FOLDER fit    [FIT0 ...] [--spectrum N|ID|TIME] [options]
     plumeIR plot RESULTS_FOLDER canvas                      [options]
 
 Draws what the retrieval stored, with at most one simple line through the
-points, into ``RESULTS_FOLDER/plots/``.  Ratios to quote come from ``plumeIR
-analyse``.  Names of quantities: ``plumeIR.quantities``.
+points, into ``RESULTS_FOLDER/plots/``.  Whether a ratio changes along the
+series comes from ``plumeIR analyse``.  Names of quantities:
+``plumeIR.quantities``.
 """
 
 from __future__ import annotations
@@ -22,16 +24,20 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from plumeIR._style import style_context
+from plumeIR.constants import PLOT_COLORS
+from plumeIR.plotting.style import PANEL_SIZE, style_context
 from plumeIR.exceptions import PlumeIRError
 from plumeIR.labels import plain
-from plumeIR.output import PLOTS_DIR, StoredResults, load_results
+from plumeIR.series.names import PLOTS_DIR
+from plumeIR.series.fits import error_correlation
+from plumeIR.series.folder import StoredResults, read_quantities, read_results_folder
 from plumeIR.plotting.coloring import PointColors, point_colors
 from plumeIR.plotting.quantity_plots import (
-    PlotOptions, default_series, describe_fit, fit_line, same_units, scatter_figure,
-    series_figure, series_panels,
+    PlotOptions, fit_line, same_units,
 )
-from plumeIR.plotting.ratio_fit import MAX_CORRELATION, REGRESSIONS
+from plumeIR.plotting import series as series_plots
+from plumeIR.plotting.scatter import describe_fit, plot_scatter
+from plumeIR.regression import RATIO_REGRESSIONS
 from plumeIR.quantities import SPECIES, Quantity, QuantityError, QuantityTable, split_pair
 from plumeIR.retrieval.results import COL_SPECTRUM
 from plumeIR.selection import Selection, select_spectra
@@ -39,8 +45,6 @@ from plumeIR.selection import Selection, select_spectra
 logger = logging.getLogger(__name__)
 
 FORMATS: tuple[str, ...] = ("png", "pdf", "svg")
-#: Written under a scatter with a line.
-QUICK_LOOK = "quick look, not the quoted ratio"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Plot a finished series from its results folder: any quantities against "
                     "each other or against time. Nothing is fitted again.")
     p.add_argument("results_dir", type=Path, metavar="RESULTS_FOLDER")
-    sub = p.add_subparsers(dest="what", required=True, metavar="{list,ratio,series,canvas}")
+    sub = p.add_subparsers(dest="what", required=True,
+                           metavar="{list,ratio,series,fit,canvas}")
 
     out = argparse.ArgumentParser(add_help=False)
     out.add_argument("--output-dir", type=Path, metavar="DIR",
@@ -72,21 +77,21 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--color-range", nargs=2, type=float, metavar=("LO", "HI"),
                         help="ends of the colour scale (default: the 2nd-98th percentiles)")
     common.add_argument("--errors", action=argparse.BooleanOptionalAction,
-                        help="draw 1 sigma fit errors (default: series only)")
+                        help="draw 1 sigma fit errors (default: on)")
     common.add_argument("--show", action="store_true", help="also open a window")
     common.add_argument("--format", choices=FORMATS, default="png",
                         help="of the figures (default %(default)s)")
     common.add_argument("--csv", action="store_true", help="also write the points plotted")
 
     reg = argparse.ArgumentParser(add_help=False)
-    reg.add_argument("--regression", choices=(*REGRESSIONS, "none"),
+    reg.add_argument("--regression", choices=(*RATIO_REGRESSIONS, "none"),
                      help="line through the points")
 
     sub.add_parser("list", help="the names of the series' quantities",
                    description="List the quantities of the series, by name.")
     r = sub.add_parser("ratio", parents=[out, common, reg],
                        help="one quantity against another",
-                       description="One scatter plot per pair. Two species get a line (York).")
+                       description="One scatter plot per pair. Two species get a line (ODR).")
     r.add_argument("pairs", nargs="+", metavar="Y:X",
                    help="e.g. HCl:SO2, or any two quantities (FIT1_fov:FIT1_shift)")
     s = sub.add_parser("series", parents=[out, common], help="quantities against time",
@@ -94,7 +99,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("names", nargs="*", metavar="NAME",
                    help="quantities (default: the targets, R2 and the sun fraction)")
     s.add_argument("--overlay", action="store_true", help="one panel (same units only)")
+    s.add_argument("--no-join", dest="join", action="store_false",
+                   help="points only, without the faint line joining consecutive "
+                        "spectra (which breaks at pauses and at spectra not drawn)")
     s.add_argument("--utc", action="store_true", help="UTC time axis")
+    f = sub.add_parser("fit", help="one spectrum's fit, one figure per window",
+                       description="One spectrum's fit in each window: the measured and model "
+                                   "spectra and the residual.")
+    f.add_argument("windows", nargs="*", metavar="WINDOW",
+                   help="window labels, e.g. FIT0 PATH (default: every window)")
+    f.add_argument("--spectrum", default="-1", metavar="N|ID|TIME",
+                   help="the spectrum: its number (1 the first, -1 the last), its id as "
+                        "stored, or a time on the instrument clock (HH:MM[:SS]), which "
+                        "picks the nearest (default: the last)")
+    f.add_argument("--output-dir", type=Path, metavar="DIR",
+                   help=f"where to write (default RESULTS_FOLDER/{PLOTS_DIR})")
+    f.add_argument("--show", action="store_true", help="also open a window")
+    f.add_argument("--format", choices=FORMATS, default="png",
+                   help="of the figures (default %(default)s)")
     sub.add_parser("canvas", parents=[out, select, reg], help="the final figures of --save-plots",
                    description="Write the figures a run writes with --save-plots, including "
                                "the config's *PLOT ratios.")
@@ -110,7 +132,7 @@ class _Series:
 
     def __init__(self, stored: StoredResults, args: argparse.Namespace) -> None:
         self.stored = stored
-        self.quantities = QuantityTable.from_results(stored)
+        self.quantities = read_quantities(stored)
         self.all_ids = [str(s) for s in stored.table.df[COL_SPECTRUM].drop_duplicates()]
         self.selection: Selection = select_spectra(
             self.quantities, self.all_ids, getattr(args, "where", ()),
@@ -132,20 +154,7 @@ class _Series:
 
     def correlation(self, x: Quantity, y: Quantity) -> np.ndarray | float:
         """Correlation of two columns' errors, where one window fitted both."""
-        fits = self.stored.fits
-        if fits is None or x.window is None or x.window != y.window:
-            return 0.0
-
-        def parameter(q: Quantity) -> str:
-            return q.name.removeprefix(f"{q.window}_")
-
-        try:
-            r = fits.correlation(x.window, parameter(x), parameter(y))
-        except KeyError:
-            return 0.0
-        by_id = dict(zip(fits.spectrum_ids, r))
-        r = np.array([by_id.get(i, np.nan) for i in self.ids], dtype=float)
-        return np.clip(np.nan_to_num(r, nan=0.0), -MAX_CORRELATION, MAX_CORRELATION)
+        return error_correlation(self.stored.fits, x, y, self.ids)
 
 
 def _slug(name: str) -> str:
@@ -192,28 +201,6 @@ def _save(fig, path: Path) -> Path:
     return path
 
 
-def quoted_ratio(results_dir: Path, y: Quantity, x: Quantity) -> str | None:
-    """
-    The pooled molar ratio of a finished analysis (``analysis/ratios.csv``),
-    or ``None`` without one for this pair of gases.
-    """
-    from plumeIR.analysis.cli import ANALYSIS_DIR
-    from plumeIR.analysis.report import RATIOS_NAME
-
-    path = results_dir / ANALYSIS_DIR / RATIOS_NAME
-    if not (x.species and y.species) or x.is_mass_column or not path.is_file():
-        return None
-    try:
-        t = pd.read_csv(path).set_index("gas")
-        # The reference gas is the row with no ratio to itself.
-        if pd.notna(t.at[x.species, "pooled"]) or t.at[y.species, "unit"] != "mol/mol":
-            return None
-        ratio, err = float(t.at[y.species, "pooled"]), float(t.at[y.species, "pooled_err"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return f"{ratio:.4g} ± {err:.2g} (pooled, plumeIR analyse)" if np.isfinite(ratio) else None
-
-
 # =============================================================================
 # The plots
 # =============================================================================
@@ -250,20 +237,22 @@ def plot_ratios(series: _Series, args: argparse.Namespace, out_dir: Path) -> lis
     color_by = _color_by(args, series.quantities)
     colors, color_q = series.colors(color_by, args.color_range)
     options = PlotOptions(color_by, args.color_range, args.errors,
-                          REGRESSIONS.get(args.regression, args.regression))
+                          args.regression)
     written: list[Path] = []
     for raw_x, raw_y in pairs:
         x, y = same_units(raw_x, raw_y)
         fit = fit_line(x, y, options.regression, series.correlation(x, y))
         notes = [series.selection.describe()] if series.selection.notes else []
         if fit is not None:
-            quoted = quoted_ratio(series.stored.results_dir, y, x)
-            notes.append(QUICK_LOOK + (f": {quoted}" if quoted else ""))
-            print(plain(describe_fit(x, y, fit)), f"[{QUICK_LOOK}]")
-            if quoted:
-                print(f"  quoted: {quoted}")
-        fig, _ = scatter_figure(x, y, options, colors, fit, "; ".join(notes),
-                                _make_figure(args.show))
+            print(plain(describe_fit(x, y, fit)))
+        ax = None
+        if args.show:
+            with style_context():
+                ax = _make_figure(True)(figsize=PANEL_SIZE, layout="constrained").add_subplot()
+        fig, _ = plot_scatter(
+            x, y, ax, fit=fit, colors=colors, errors=options.errors is not False,
+            color=PLOT_COLORS.get(y.species) if color_by == "species" else None,
+            note="; ".join(notes))
         path = out_dir / _stem("scatter", y.name, x.name, color_by=color_by)
         written.append(_save(fig, path.with_name(f"{path.name}.{args.format}")))
         if args.csv:
@@ -280,41 +269,77 @@ def plot_series(series: _Series, args: argparse.Namespace, out_dir: Path) -> lis
         color_by = None            # as they are
     colors, color_q = series.colors(color_by, args.color_range)
     options = PlotOptions(color_by, args.color_range, args.errors, overlay=args.overlay,
+                          join=args.join,
                           utc=args.utc)
-    names = args.names or default_series(series.quantities, series.ids)
+    names = args.names or series_plots.default_series(series.quantities, series.ids)
     note = series.selection.describe() if series.selection.notes else ""
-    fig, _ = series_figure(series.quantities, series.all_ids, names, options,
-                           series.selection.keep, colors, note, _make_figure(args.show))
+    fig, _ = series_plots.plot_series(series.quantities, names, ids=series.all_ids,
+                                      fig=_make_figure(True)() if args.show else None,
+                                      keep=series.selection.keep, colors=colors,
+                                      errors=options.errors is not False,
+                                      overlay=options.overlay, utc=options.utc,
+                                      join=options.join,
+                                      acquired=getattr(series.stored, "acquired", None), note=note)
     shown = args.names if len(args.names) <= 4 else [*args.names[:3], "etc"]
     path = out_dir / _stem("series", *shown, *(["overlay"] if args.overlay else []),
+                           *([] if args.join else ["points"]),
                            color_by=color_by)
     written = [_save(fig, path.with_name(f"{path.name}.{args.format}"))]
     if args.csv:
-        columns = [q for p in series_panels(series.quantities, series.ids, names) for q in p]
+        columns = [q for p in series_plots.series_panels(series.quantities, series.ids, names) for q in p]
         csv = path.with_name(f"{path.name}.csv")
         _frame(series.ids, [*columns, color_q]).to_csv(csv, index=False)
         written.append(csv)
     return written
 
 
+def plot_fits(results_dir: Path, args: argparse.Namespace, out_dir: Path) -> list[Path]:
+    """``plumeIR plot fit``: one spectrum's fit per window."""
+    from plumeIR.plotting.figure_sets import fit_figures, save_figures
+    from plumeIR.plotting.fit import window_titles
+    from plumeIR.selection import find_spectrum
+    from plumeIR.series.results import load_results
+
+    results = load_results(results_dir)
+    ids = results.spectrum_ids
+    k = find_spectrum(ids, args.spectrum)
+    fits = results.fits(k)
+    unknown = [w for w in args.windows if w not in fits]
+    if unknown:
+        raise PlumeIRError(f"no window {', '.join(unknown)} in this series; it has "
+                           f"{', '.join(fits)}")
+    if args.windows:
+        fits = {w: fits[w] for w in args.windows}
+    print(f"spectrum {k + 1} of {len(ids)}: {ids[k]}")
+    figures = fit_figures(fits, geometry=results.geometry, spec_type=results.spec_type(k),
+                          titles=window_titles(results.window_configs),
+                          heading=f"Spectrum {k + 1} of {len(ids)}: {ids[k]}",
+                          names=f"fit_{{window}}_{{spectrum}}.{args.format}",
+                          figure=_make_figure(True) if args.show else None)
+    return save_figures(figures, out_dir)
+
+
 def plot_canvas(results_dir: Path, args: argparse.Namespace, out_dir: Path) -> list[Path]:
     """``plumeIR plot canvas``: the final figures of ``--save-plots``."""
-    from plumeIR.plotting.canvas import save_final_figures, window_titles
-    from plumeIR.plotting.inspector import InspectOptions
-    from plumeIR.plotting.state import SeriesState
+    from plumeIR.layouts.canvas import final_figures
+    from plumeIR.plotting.figure_sets import save_figures
+    from plumeIR.plotting.fit import window_titles
+    from plumeIR.layouts.inspector import InspectOptions
+    from plumeIR.layouts.view_state import ViewState
+    from plumeIR.series.results import load_results
 
     if args.regression == "none":
         raise PlumeIRError("--regression none: the canvas' ratios always have a line")
-    state = SeriesState.from_results_dir(results_dir)
-    InspectOptions(color_by=args.color_by, regression=REGRESSIONS.get(args.regression),
-                   where=tuple(args.where), start=args.start, stop=args.stop).apply(state)
-    if state.n_received:
+    results = load_results(results_dir)
+    view = InspectOptions(color_by=args.color_by, regression=args.regression,
+                          where=tuple(args.where), start=args.start, stop=args.stop
+                          ).apply(results, ViewState.for_finished(results))
+    if results.n_received:
         # The last one, as a run's.
-        state.select(state.n_received - 1 if state.kept is None
-                     else int(np.flatnonzero(state.kept)[-1]))
-        state.deselect()
-    return save_final_figures(state, out_dir, window_titles(state.window_configs),
-                              label=state.quantities.geometry or "")
+        view = view.select(results, results.n_received - 1 if view.kept is None
+                           else int(np.flatnonzero(view.kept)[-1])).deselect()
+    return save_figures(final_figures(results, view, window_titles(results.window_configs),
+                                      label=results.quantities.geometry or ""), out_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -330,11 +355,12 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)-7s %(message)s")
     results_dir = args.results_dir.expanduser()
     try:
-        if args.what == "canvas":
+        if args.what in ("canvas", "fit"):
             out_dir = (args.output_dir or results_dir / PLOTS_DIR).expanduser()
-            written = plot_canvas(results_dir, args, out_dir)
+            draw = plot_canvas if args.what == "canvas" else plot_fits
+            written = draw(results_dir, args, out_dir)
         else:
-            series = _Series(load_results(results_dir, require_fits=False), args)
+            series = _Series(read_results_folder(results_dir, require_fits=False), args)
             if args.what == "list":
                 print("\n".join(list_names(series)))
                 return 0

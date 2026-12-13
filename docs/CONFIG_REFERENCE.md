@@ -160,7 +160,7 @@ Gas ratios and live plotting (optional section).
 |---|---|---|---|---|---|
 | `ratios` | list | `None` |  |  | Species ratios y:x, e.g. HCl:SO2, CO2:SO2 (targets of active windows). None = no ratios |
 | `scroll` | int | `200` |  | >= 3 | Number of latest spectra highlighted and regressed while a run is live |
-| `regression` | str | `siegel` |  | one of siegel, theil, odr | Ratio regression: Siegel repeated medians, Theil-Sen, or odr (York et al. 2004, weighted by both columns' fit errors) |
+| `regression` | str | `odr` |  | one of odr, siegel, theil | Ratio regression: odr (orthogonal distance regression, weighted by both columns' fit errors, solved by York et al. 2004), siegel (Siegel repeated medians) or theil (Theil-Sen) |
 | `color_by` | str | `None` |  |  | Colour of the points on the ratio plots: a target (e.g. N2O, plume_temp), any window's parameter or fit quality (FIT3_atm_temp, FIT1_R2), time, sun_fraction (solar), tracer (layer: the path from *PATH; solar: XN2O), plume (the SO2 column, else the first target's) or species (the y species' own colour). None = one colour for every spectrum |
 | `rh` | float | `None` | % | in (0, 100] | Relative humidity at collection, for the H2O background on ratio panels (layer). None = no H2O background |
 

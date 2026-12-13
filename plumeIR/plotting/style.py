@@ -1,16 +1,21 @@
 """
-Shared plot style, colours and axis utilities for plumeIR v3.
+The plumeIR plot style: rcParams, colours, colour maps, figures and saving.
 
-DEPENDENCY RULE: This module imports only numpy and matplotlib.
-It must never import from any other plumeIR module.  plumeIR.plotting
-imports from here; keeping this a strict leaf leaves the plotting code
-free to import plumeIR.spectra without a cycle.  It does not import
-``pyplot`` either: drawing code takes the Axes it is given, and only a
-client layout (``plumeIR.plotting.canvas``) touches pyplot.
+One dict, :data:`STYLE`, applied with :func:`style_context`
+(``matplotlib.rc_context``) around figure creation and drawing;
+:func:`apply_style` sets it globally, for scripts.  A plot function given no
+axes makes its figure with :func:`new_figure` (a
+``matplotlib.figure.Figure``, no pyplot), and :func:`save_figure` saves one.
 
-The style is one dict, :data:`STYLE`, applied with :func:`style_context`
-(``matplotlib.rc_context``) around figure creation and drawing.
-:func:`apply_style` sets it globally, for scripts.
+Colour maps are named in :data:`plumeIR.constants.PLOT_CMAPS` and resolved
+here (:func:`resolve_cmap`, :func:`gas_cmap`): ``cmc.`` names are cmcrameri,
+any other is Matplotlib's, and a name that does not resolve logs a warning
+and falls back to a map shipped with Matplotlib, never to another cmcrameri
+one.
+
+Imports numpy, matplotlib and :mod:`plumeIR.constants` only (no pyplot):
+every plotting module imports it, so it must import none of them.  Was
+``plumeIR/_style.py`` until 2026-12-10.
 
 Ported from mieEODG/mieEODG/plotting.py with minor adaptations.
 Original: mieEODG/mieEODG/plotting.py::_add_top_axis, lines 98–151.
@@ -18,12 +23,21 @@ Original: mieEODG/mieEODG/plotting.py::_add_top_axis, lines 98–151.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager
+from pathlib import Path
 
 import numpy as np
 import matplotlib as mpl
+from matplotlib import colormaps
 from matplotlib import colors as mcolors
 from matplotlib.axes import Axes
+from matplotlib.colors import Colormap
+from matplotlib.figure import Figure
+
+from plumeIR.constants import PLOT_CMAPS
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # rcParams — consistent figure style across all plumeIR plots
@@ -57,9 +71,6 @@ STYLE: dict[str, object] = {
     "savefig.dpi":                   150,
     "savefig.bbox":                  "tight",
 }
-
-#: Former name of :data:`STYLE`.
-_RCPARAMS = STYLE
 
 #: Font size for annotations (house style).
 ANNOTATION_SIZE = 7
@@ -172,9 +183,10 @@ def _fn(x):
 # ---------------------------------------------------------------------------
 # Secondary top-axis
 # Ported from mieEODG/mieEODG/plotting.py::_add_top_axis, lines 98–151
+# (named add_top_axis here since 2026-12-10)
 # ---------------------------------------------------------------------------
 
-def _add_top_axis(
+def add_top_axis(
     ax: Axes,
     units: str = "um",
 ) -> Axes | None:
@@ -224,3 +236,110 @@ def _add_top_axis(
 
     secax.set_xlabel(xlabel, fontsize=9)
     return secax
+
+
+# ---------------------------------------------------------------------------
+# Figures and saving
+# ---------------------------------------------------------------------------
+
+#: House figure sizes [in]: a spectrum, a single panel, one panel in a grid.
+SPECTRUM_SIZE: tuple[float, float] = (10.0, 4.2)
+PANEL_SIZE: tuple[float, float] = (6.4, 4.4)
+GRID_PANEL_SIZE: tuple[float, float] = (3.0, 2.7)
+
+#: Resolution of saved figures [dpi].
+SAVE_DPI = 150
+
+
+def new_figure(figsize: tuple[float, float] = PANEL_SIZE, **kwargs) -> Figure:
+    """
+    A figure for a plot function given no axes: a
+    ``matplotlib.figure.Figure`` with constrained layout, not registered with
+    pyplot (so nothing opens a window, and nothing needs closing).
+
+    Call it inside :func:`style_context`, so the figure takes the style.
+
+    Parameters
+    ----------
+    figsize : tuple of float
+        Width and height [in].
+    **kwargs
+        Passed to ``Figure``.
+    """
+    kwargs.setdefault("layout", "constrained")
+    return Figure(figsize=figsize, **kwargs)
+
+
+def axes_or_new(ax: "Axes | None", figsize: tuple[float, float] = PANEL_SIZE
+                ) -> tuple[Figure, "Axes"]:
+    """
+    ``(ax.figure, ax)``, or a new figure (:func:`new_figure`) with one axes.
+
+    The start of every plot function given ``ax=None``; call it inside
+    :func:`style_context`.
+    """
+    if ax is None:
+        ax = new_figure(figsize).add_subplot()
+    return ax.figure, ax
+
+
+def save_figure(fig: Figure, path: str | Path, dpi: int = SAVE_DPI) -> Path:
+    """
+    Save a figure (``bbox_inches='tight'``); the folder is created if missing.
+
+    Parameters
+    ----------
+    fig : matplotlib.figure.Figure
+    path : str or Path
+        The format follows the suffix.
+    dpi : int
+
+    Returns
+    -------
+    Path
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=dpi, bbox_inches="tight")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Colour maps
+# ---------------------------------------------------------------------------
+
+#: For a species without a map of its own.
+FALLBACK_CMAP_NAME = "cmc.grayC_r"
+#: When a name does not resolve (Matplotlib's own, so always present).
+_SAFE_CMAP_NAME = "Greys"
+
+
+def resolve_cmap(name: str) -> Colormap:
+    """
+    The colour map of a name.
+
+    Parameters
+    ----------
+    name : str
+        ``"cmc.<map>"`` for cmcrameri, else a Matplotlib colour map name.
+
+    Returns
+    -------
+    matplotlib.colors.Colormap
+        Matplotlib's ``Greys`` for a name that does not resolve (logged).
+    """
+    try:
+        if name.startswith("cmc."):
+            import cmcrameri.cm as cmc
+
+            return getattr(cmc, name[4:])
+        return colormaps[name]
+    except (ImportError, AttributeError, KeyError):
+        logger.warning("Colour map %r not available; using %s", name, _SAFE_CMAP_NAME)
+        return colormaps[_SAFE_CMAP_NAME]
+
+
+def gas_cmap(species: str) -> Colormap:
+    """Per-species colour map (:data:`plumeIR.constants.PLOT_CMAPS`), with a
+    neutral fallback for a species without one."""
+    return resolve_cmap(PLOT_CMAPS.get(species, FALLBACK_CMAP_NAME))

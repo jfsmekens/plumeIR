@@ -14,6 +14,7 @@ import pytest
 from plumeIR.config.objects import FitWindowConfig, LayerGeometry, SolarGeometry
 from plumeIR.constants import POSSIBLE_AEROSOLS, POSSIBLE_GASES
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
+from plumeIR.series.folder import read_quantities
 from plumeIR.plotting.coloring import point_colors
 from plumeIR.quantities import SPECIES, WORDS, Quantity, QuantityError, QuantityTable
 from plumeIR.retrieval.results import _COLUMNS, ResultsTable
@@ -261,7 +262,7 @@ class TestSolarAndWholeSpectrum:
         pd.DataFrame({"spectrum_id": IDS, "window": "FIT1", "gas": "N2O", "delta_ppm": 1.0,
                       "delta_ppm_error": 0.1}).to_csv(tmp_path / "analysis" / "xgas.csv",
                                                       index=False)
-        q = QuantityTable.from_results(SimpleNamespace(
+        q = read_quantities(SimpleNamespace(
             table=table, config={"geometry": SOLAR}, results_dir=tmp_path))
         for name, value in (("sun_fraction", 0.8), ("sun_elev", 30.0), ("dXN2O", 1.0)):
             np.testing.assert_allclose(q.resolve(name, IDS).values, value)

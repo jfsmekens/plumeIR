@@ -79,7 +79,7 @@ def resolve_plume_temp(geometry, profile_built: bool = False):
     anyway, and that is the authoritative path.
 
     With ``*GEOMETRY sounding`` set the profile is not yet built when the
-    config is, so this waits: :func:`plumeIR.pipeline.prepare_run` calls it
+    config is, so this waits: :func:`plumeIR.series.prepare.prepare_run` calls it
     again with ``profile_built=True``.
     """
     if not isinstance(geometry, EmissionGeometry) or geometry.plume_temp is not None:
@@ -132,7 +132,8 @@ def build_from_config(path: str | Path) -> dict:
     return build_from_raw(read_config(path), base_dir=Path(path).resolve().parent)
 
 
-def build_from_raw(raw: dict, base_dir: str | Path | None = None) -> dict:
+def build_from_raw(raw: dict, base_dir: str | Path | None = None, *,
+                   check_files: bool = True) -> dict:
     """
     Validate and build all objects from a raw config dict.
 
@@ -152,6 +153,9 @@ def build_from_raw(raw: dict, base_dir: str | Path | None = None) -> dict:
         Directory that relative paths in ``raw`` are resolved against
         (:func:`~plumeIR.config.paths.resolve_config_paths`).  ``None`` means
         the current working directory.
+    check_files : bool
+        Check that the files and folders the config names exist.  ``False``
+        reopens a finished series' config, whose inputs are not read again.
 
     Returns
     -------
@@ -176,7 +180,7 @@ def build_from_raw(raw: dict, base_dir: str | Path | None = None) -> dict:
 
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     raw = resolve_config_paths(normalise(raw), base)
-    validate(raw)
+    validate(raw, check_files=check_files)
 
     data     = build_data_config(raw.get("DATA", {}))
     model    = build_model(raw["MODEL"])

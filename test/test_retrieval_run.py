@@ -148,7 +148,7 @@ def test_stream_runs_nothing_until_read(monkeypatch):
     import plumeIR.retrieval.run as run
     from plumeIR.retrieval import iter_retrieval
     calls = []
-    monkeypatch.setattr(run, "_fit_spectrum", lambda *a, **k: calls.append(1) or [])
+    monkeypatch.setattr(run, "fit_windows", lambda *a, **k: calls.append(1) or [])
     spectra, refs, params, windows, geom, retr, _ = _setup()
     gen = iter_retrieval(spectra, refs, params, windows, geom, retr)
     assert calls == []
@@ -237,12 +237,12 @@ def _fov_free_setup():
 @pytest.mark.parametrize("staged", [False, True])
 def test_stage_fov_calls(staged):
     from dataclasses import replace
-    from plumeIR.retrieval.run import _fit_spectrum
+    from plumeIR.retrieval.run import fit_windows
     spectra, refs, params, windows, geom, retr = _fov_free_setup()
     retr = replace(retr, fit_fov=True, stage_fov=staged)
     backend = _RecordingBackend()
-    fr = _fit_spectrum(spectra[1], references=refs, params=params, windows=windows,
-                       geometry=geom, retrieval=retr, backend=backend, sigma=None)[0]
+    fr = fit_windows(spectra[1], references=refs, params=params, windows=windows,
+                     geometry=geom, retrieval=retr, backend=backend, sigma=None)[0]
     if not staged:
         assert len(backend.calls) == 1 and "fov" in backend.calls[0][0]
         return
@@ -257,12 +257,12 @@ def test_stage_fov_calls(staged):
 def test_stage_fov_inert_without_free_fov():
     """With fov held by the config there is nothing to stage: one call."""
     from dataclasses import replace
-    from plumeIR.retrieval.run import _fit_spectrum
+    from plumeIR.retrieval.run import fit_windows
     spectra, refs, params, windows, geom, retr, _ = _setup()
     backend = _RecordingBackend()
-    _fit_spectrum(spectra[0], references=refs, params=params, windows=windows,
-                  geometry=geom, retrieval=replace(retr, stage_fov=True),
-                  backend=backend, sigma=None)
+    fit_windows(spectra[0], references=refs, params=params, windows=windows,
+                geometry=geom, retrieval=replace(retr, stage_fov=True),
+                backend=backend, sigma=None)
     assert len(backend.calls) == 1
 
 
@@ -327,3 +327,39 @@ class TestMeasuredDtProx:
         with pytest.raises(FitError, match="opaque band"):
             _measured_dt_prox(self._params(), self._spectrum(wn, 290.0),
                               self._geometry(), SimpleNamespace(T_surface=293.5), "s")
+
+
+def test_fit_spectrum_gives_what_the_run_gives():
+    """``series.prepare.fit_spectrum`` is the run's per-spectrum step."""
+    from plumeIR.config.objects import DataConfig, ModelConfig
+    from plumeIR.series.prepare import RunSetup, fit_spectrum
+    spectra, refs, params, windows, geom, retr, _ = _setup()
+    setup = RunSetup(data=DataConfig(data_dir=Path("/data")), model=ModelConfig(),
+                     geometry=geom, retrieval=retr, windows=windows, params=params,
+                     references=refs, spectra=list(spectra))
+    one = fit_spectrum(spectra[1], setup)
+    from plumeIR.retrieval.run import iter_retrieval
+    ran = list(iter_retrieval(spectra, refs, params, windows, geom, retr))[1]
+    assert list(one) == list(windows)
+    for fr in ran.fits:
+        assert one[fr.window_label].values == fr.values
+
+
+def test_unguarded_parallel_script_fails_instead_of_hanging(tmp_path):
+    """A script without the ``__main__`` guard: the workers die while starting
+    and the parent raises, rather than waiting on them."""
+    import subprocess
+    import sys
+    script = tmp_path / "unguarded.py"
+    script.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "from test_retrieval_run import _setup\n"
+        "from plumeIR.retrieval.run import iter_retrieval\n"
+        "spectra, refs, params, windows, geom, retr, _ = _setup()\n"
+        "list(iter_retrieval(spectra, refs, params, windows, geom, retr,\n"
+        "                    parallel=True, n_workers=1))\n")
+    done = subprocess.run([sys.executable, str(script)], capture_output=True,
+                          text=True, timeout=180, cwd=tmp_path)
+    assert done.returncode != 0
+    assert "FitError" in done.stderr and "__main__" in done.stderr

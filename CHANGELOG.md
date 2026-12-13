@@ -1,7 +1,7 @@
 # Changelog
 
 - [Moving from v2 to v3](#moving-from-v2-to-v3): what changes for a v2 user, and by how much
-- [3.0.0rc7](#300rc7--2026-12-08), [3.0.0rc6](#300rc6--2026-11-23), [3.0.0rc5](#300rc5--2026-11-18), [3.0.0rc4](#300rc4--2026-11-15), [3.0.0rc3](#300rc3--2026-11-13): the previews
+- [3.0.0rc8](#300rc8--2026-12-12), [3.0.0rc7](#300rc7--2026-12-08), [3.0.0rc6](#300rc6--2026-11-23), [3.0.0rc5](#300rc5--2026-11-18), [3.0.0rc4](#300rc4--2026-11-15), [3.0.0rc3](#300rc3--2026-11-13): the previews
 
 ---
 
@@ -202,6 +202,185 @@ explained.
 ---
 
 # Previews
+
+## 3.0.0rc8 — 2026-12-12
+
+plumeIR is now a Python package first, a command line second (a GUI, not yet
+written, will be third): everything a run, an inspection or an analysis does
+is a library function, and the command line only calls them. **No retrieved
+number changes, and the config keys and the files of a results folder are
+unchanged,** except that the ratio regression now defaults to ODR and two
+`ratios.csv` columns are renamed (below).
+Figures change in look. Python names moved without aliases: a script written
+against rc7 needs the new names listed at the end.
+
+### Ratio regression
+
+- **ODR is the default** (`*PLOT regression`), as in the analysis; it was
+  Siegel, v2's default. A config that sets `regression` is unaffected (the
+  layer example sets `odr`); one that does not now gets ODR lines in
+  `summary.txt`, the canvas, the inspector and the ratio figures.
+- **One name, ODR**, for orthogonal distance regression, in options, output
+  and figures. York et al. (2004) is cited as the method that solves it; the
+  word no longer names it. `--regression york` is gone (use `odr`), and
+  figures and `summary.txt` say "ODR" where some said "York". In
+  `analysis/ratios.csv` the ODR error is now `series_line_err` (see
+  "Composition analysis" below).
+- `r` in the inspector now cycles ODR, Siegel, Theil-Sen.
+
+### Composition analysis
+
+- **The ratio is the series line** (one ODR line through the series), with
+  its ODR error, √MSWD-scaled. It was the pooled ratio, with block-jackknife
+  errors.
+- **Each ratio reports whether it changes along the series**:
+  consecutive windows of `--width`, their slopes against their own scatter
+  (χ²/dof, p) and ranked against time and against plume level (Spearman ρ, p),
+  with a reading ("consistent with one ratio", "varies, without a trend",
+  "changes with time / plume level"). New: `plumeIR.analysis.ratio_change`,
+  `analysis/change.py`.
+- **The pooled ratio and the jackknife errors are an option**: `plumeIR
+  analyse --pooled`, `AnalysisSettings(pooled=True)`. Without it they are
+  neither computed nor drawn (the overview, the moving-ratio and series
+  figures). `series_ratios` computes no jackknife unless given
+  `jackknife_width`.
+- `ratios.csv`: `series_line_err` is the ODR error (it was the jackknife);
+  new `windows`, `chi2_dof`, `p_windows`, `rho_time`, `p_time`,
+  `rho_level`, `p_level`, `change`; `window_median` is gone (`window_p05`,
+  `window_p95` stay, now the change test's windows: consecutive, no longer
+  centred moving windows); with `--pooled`: `series_line_err_jk`, `pooled`,
+  `pooled_err_jk`, `pooled_err_odr`, `pooled_mswd`, `pooled_windows`. Solar:
+  `full_sun_change` beside `full_sun_line`; `full_sun_pooled` and
+  `full_sun_pooled_err_jk` with `--pooled`.
+- `analysis.txt`: a change table under the ratios; the pooled table with
+  `--pooled`.
+- `plumeIR plot ratio` no longer writes "quick look, not the quoted ratio"
+  under its line, nor prints a stored pooled ratio
+  (`stored_pooled_ratio` is gone).
+- **The all-species fit takes one background per series**, as the series
+  line (it took one per window), and the source count (`rank.csv`) uses the
+  same. With `--pooled` the per-window form is reported beside it
+  (`all_gas_pooled`, `all_gas_pooled_err_jk` in `ratios.csv`).
+- **Its errors are formal**: from the fit's χ² in the ratios, each species'
+  errors first scaled by the square root of its own reduced χ² where above
+  1, and carried to the molar and mass fractions with their correlation.
+  For two gases they equal the ODR errors. They were block-jackknife errors.
+  New: `plumeIR.analysis.mlpca.ratio_covariance`,
+  `plumeIR.analysis.components.species_scatter`.
+- `composition` defaults to `intercept="group"` and `jackknife=False`; with
+  `jackknife=True` the jackknife errors are extra columns (`ratio_err_jk`,
+  `fraction_err_jk`, `mass_fraction_err_jk`, `n_blocks`). `rank_table`
+  defaults to `intercept="group"`. `moving_composition` defaults to
+  `jackknife_blocks=0`, formal errors per window, and keeps each window's
+  covariance of the fractions (`MovingComposition.covariance`,
+  `mass_covariance`) for the edges of the stacked fractions.
+- **Aerosols are kept out of the multi-gas fit and the source count**: they
+  condense in the plume from plume and ambient water, so they take in water
+  from outside the gas mixture. The composition fits the gases together and
+  each aerosol on its own line against the reference gas (its ODR line),
+  from which its ratio and mass fraction follow; `Composition.fit` is the
+  gas fit (`None` with one gas). `rank.csv` counts the gases only; with one
+  gas there is no source count (`SeriesAnalysis.rank` is `None`). New
+  `scatter` column of `ratios.csv` and of `composition`'s table: each gas's
+  reduced χ² in the gas fit, each aerosol's line MSWD.
+- Removed: `plumeIR analyse --no-jackknife` and `AnalysisSettings.jackknife`
+  (no fit is slow enough to skip any more).
+
+### Command line
+
+- `plumeIR plot RESULTS_FOLDER fit [WINDOW ...] [--spectrum N|ID|TIME]`:
+  one spectrum's fit in each window, or the windows named; the spectrum by
+  its number (`-1` the last, the default), its id, or a time (the nearest).
+- A test now runs the installed `plumeIR` command. An editable install made
+  before rc8 keeps a launcher that imports `plumeIR.__main__.main`, which no
+  longer exists; reinstall (`pip install -e . --no-deps`) to fix it.
+
+### Python interface
+
+- `import plumeIR` gives `plumeIR.run(config)` (a whole run, writing the
+  results folder like the command line; `save=False` keeps it in memory),
+  `plumeIR.start_run` (the fits as they come; `stop()` ends a run early),
+  `plumeIR.load_results(folder)` (a finished folder reopened, no data, profile
+  or RFM needed), `plumeIR.build_config`, `plumeIR.prepare_run` and
+  `plumeIR.fit_spectrum(spectrum, setup)`. Each returns or holds a
+  `SeriesResults`: columns, quantities, ratio regressions and the stored fits.
+  `docs/USAGE.md`, "From Python".
+- **Plot functions work on their own:** `plumeIR.plotting.plot_*` take
+  library data and `ax=None`, make a figure without pyplot when given no
+  axes, return `(fig, ax)`, and never show or save anything: `plot_fit`,
+  `plot_ratio`, `plot_series`, `plot_scatter`, `plot_spectrum`, the analysis,
+  composition, Xgas and preprocessing plots. The sets of figures the command
+  line writes (`run_figures`, `analysis_figures`, `ratio_figures`,
+  `preprocess_figures`, `xgas_figures`) return `{file name: figure}`;
+  `save_figures` writes one.
+- A script using `parallel=True` without an `if __name__ == "__main__":`
+  guard now fails within seconds with an error naming the guard; it hung.
+
+### Figures
+
+- **One look for every scatter**: the run's ratio figure, `plumeIR plot
+  ratio`, the analysis window scatter, the overview and the preprocessing
+  correlations. Points 3.5 pt, spectra left out 3 pt and faint, fitted lines
+  black dashed. `plumeIR plot ratio` draws error bars by default
+  (`--no-errors`).
+- The final `canvas.png` rings, in its ratios, the last spectrum, the one
+  whose fits it shows.
+- **One look for every time series** (`timeseries.png`, `plumeIR plot
+  series`, the preprocessing series, the overview's reference column): one
+  panel per quantity in its own units, points with 1σ bars joined by a thin
+  line (`plumeIR plot series --no-join` for points alone). The line breaks at
+  pauses in the acquisition and wherever a spectrum acquired between two
+  drawn ones is not drawn (skipped, failed or not selected).
+- **Pauses** are found by one rule everywhere: a step between acquired
+  spectra longer than 5 times the median of the 50 steps before it (`gap`
+  still overrides). A hole made only of spectra skipped before fitting (a
+  solar series' cloud, for example) is no longer a pause, so the analysis no
+  longer splits a series there.
+- **Moving ratios** show their window: a grey scale bar of its width on
+  every panel, and the ends where a centred window is cut short hatched.
+
+### Removed
+
+- `python -m plumeIR.analysis`: use `plumeIR analyse`.
+
+### Renamed and moved Python names
+
+Modules:
+
+| rc7 | rc8 |
+|---|---|
+| `plumeIR.pipeline` | `plumeIR.series.prepare` (`prepare_run`, `prepare_spectra`, `stream_run`, `collect_run`, `RunSetup`) |
+| `plumeIR.output` | `plumeIR.series.folder` (writers, `make_results_dir`, `StoredResults`, `RunInfo`), `plumeIR.series.summary` (`run_summary`, `preprocess_summary`), `plumeIR.series.fits` (`write_fits`, `read_fits`, `FitArchive`, `StoredFit`) |
+| `plumeIR.output.load_results` | `plumeIR.load_results`, which returns a `SeriesResults` |
+| `plumeIR.__main__` | `plumeIR.cli.main` |
+| `plumeIR.analysis.cli` | `plumeIR.cli.analyse` |
+| `plumeIR.plot_cli` | `plumeIR.cli.plot` |
+| `plumeIR.sun_cli` | `plumeIR.cli.sun`; its check is `plumeIR.series.sun_check.check_solar_config` |
+| `plumeIR.atmosphere.cli` | `plumeIR.cli.sounding` |
+| `plumeIR._style` | `plumeIR.plotting.style` |
+| `plumeIR.plotting.canvas`, `.inspector`, `.analysis_view` | `plumeIR.layouts.canvas`, `.inspector`, `.overview` |
+| `plumeIR.plotting.panels` | removed: `plumeIR.plotting.fit` (`plot_fit`, `FitPlot`), `.ratio` (`plot_ratio`, `RatioPlot`), `.series` (`plot_series`); `TimeSeriesPanel` and `RatioPanel` in `plumeIR.layouts.canvas` |
+| `plumeIR.plotting.analysis_figures` | `plumeIR.plotting.moving_ratios` (`ratio_figures`) |
+| `plumeIR.plotting.ratio_fit` | `plumeIR.regression` (`fit_ratio`, `RatioFit`, `fit_correlation`) |
+
+Classes and functions:
+
+| rc7 | rc8 |
+|---|---|
+| `pipeline.run_from_config(config)` | `plumeIR.run(config, save=False)`, returning a `SeriesResults` (its `table` is what rc7 returned) |
+| `plotting.state.SeriesState` | `plumeIR.SeriesResults` (the numbers) and `plumeIR.layouts.view_state.ViewState` (what a display shows, frozen) |
+| `plotting.analysis_state.AnalysisState` | `plumeIR.analysis.windows.AnalysisWindows` (the numbers) and `plumeIR.layouts.overview_state.OverviewState` (the window shown) |
+| `canvas.save_final_figures`, `save_analysis_figures`, `save_composition_figures`, `save_preprocess_figures`, `save_xgas_figures` | `plumeIR.plotting.run_figures`, `analysis_figures`, `ratio_figures`, `preprocess_figures`, `xgas_figures`, written by `save_figures` |
+| `quantity_plots.scatter_figure`, `series_figure` | `plumeIR.plotting.plot_scatter`, `plot_series` |
+| `draw_moving_ratio`, `draw_window_quality`, `draw_series_ratios`, `draw_window_scatter` | `plot_moving_ratio`, `plot_window_quality`, `plot_series_ratios`, `plot_window_scatter` |
+| `draw_moving_composition`, `draw_rank_table`, `draw_residuals`, `draw_ratio_estimates`, `draw_composition_donut`, `draw_stacked_fractions` | `plot_moving_composition`, `plot_rank`, `plot_residuals`, `plot_ratio_estimates`, `plot_composition_donut`, `plot_stacked_fractions` |
+| `draw_plume_reference`, `draw_xgas`, `draw_delta` | `plot_plume_reference`, `plot_xgas`, `plot_delta_x` |
+| preprocessing `draw_spectrum`, `draw_registration`, `draw_background`, `draw_relative`, `draw_series`, `draw_scatter` | `plot_preprocess_spectrum`, `plot_registration`, `plot_background`, `plot_relative`, `plot_preprocess_series`, `plot_preprocess_scatter` |
+| `analysis.data.time_segments` | `plumeIR.segments` (`acquisition_segments`, `acquisition_pauses`) |
+| `constants.gas_cmap` | `plumeIR.plotting.gas_cmap` |
+
+Every `plot_*` takes `ax=None` and returns `(fig, ax)`, where the `draw_*` it
+replaces took a required `ax` first.
 
 ## 3.0.0rc7 — 2026-12-08
 

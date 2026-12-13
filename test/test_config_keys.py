@@ -471,7 +471,7 @@ def test_old_run_folder_parameter_names_are_read_as_new(tmp_path):
     """results_long.csv and fits.npz written before the rename read with new names."""
     import numpy as np
     import pandas as pd
-    from plumeIR.output import FitArchive
+    from plumeIR.series.fits import FitArchive
     from plumeIR.retrieval.results import ResultsTable
     cols = ["spectrum_id", "window", "parameter", "species", "kind", "varied", "value",
             "error", "scd", "scd_error", "pres", "temp", "is_target", "success",

@@ -39,7 +39,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -269,43 +268,6 @@ class QuantityTable:
         """The quantities of a ``ResultsTable``."""
         out = cls(geometry_name(geometry))
         out.add(table.df)
-        return out
-
-    @classmethod
-    def from_results(cls, stored) -> "QuantityTable":
-        """
-        Everything a results folder holds (``plumeIR.output.load_results``):
-        its long table, and where present the observation columns of
-        ``results_wide.csv``, ``preprocess.csv`` and ``analysis/xgas.csv``.
-        """
-        from plumeIR.analysis.cli import ANALYSIS_DIR
-        from plumeIR.analysis.xgas import COL_VISIBLE_LEGACY, XGAS_NAME
-        from plumeIR.output import PREP_NAME, WIDE_NAME
-
-        out = cls.from_table(stored.table, stored.config.get("geometry"))
-        folder = Path(stored.results_dir)
-
-        def read(path: Path) -> pd.DataFrame | None:
-            if not path.is_file():
-                return None
-            try:
-                return pd.read_csv(path, dtype={COL_SPECTRUM: str})
-            except (OSError, ValueError) as exc:      # ValueError: every pandas parse error
-                logger.warning("%s could not be read, its quantities are missing: %s", path, exc)
-                return None
-
-        wide = read(folder / WIDE_NAME)
-        if wide is not None:
-            for old, new in COL_VISIBLE_LEGACY.items():
-                if old in wide and new not in wide:
-                    wide = wide.rename(columns={old: new})
-            out.add_observations(wide.set_index(COL_SPECTRUM))
-        prep = read(folder / PREP_NAME)
-        if prep is not None:
-            out.add_preprocess(prep)
-        xgas = read(folder / ANALYSIS_DIR / XGAS_NAME)
-        if xgas is not None:
-            out.add_xgas(xgas)
         return out
 
     def add(self, rows: pd.DataFrame) -> None:

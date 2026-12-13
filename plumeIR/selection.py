@@ -164,3 +164,47 @@ def select_spectra(
         raise SelectionError(f"no spectrum meets {', '.join(notes) or 'nothing asked'}: "
                              f"the series has {len(ids)}")
     return Selection(keep, tuple(notes))
+
+
+def find_spectrum(ids: Sequence[str], text: str) -> int:
+    """
+    One spectrum of a series, by number, id or time.
+
+    Parameters
+    ----------
+    ids : sequence of str
+        The series' ``spectrum_id``, in input order.
+    text : str
+        A spectrum's id as stored; else its 1-based number in input order
+        (``1`` to ``len(ids)``, ``-1`` the last); else a time on the
+        instrument clock (``HH:MM[:SS]`` or a date and time), which picks
+        the spectrum nearest to it.
+
+    Returns
+    -------
+    int
+        Index of the spectrum, input order (0-based).
+
+    Raises
+    ------
+    SelectionError
+        If ``text`` is none of the three, or a number out of range.
+    """
+    s = text.strip()
+    ids = list(ids)
+    if not ids:
+        raise SelectionError("the series has no spectra")
+    if s in ids:
+        return ids.index(s)
+    if re.fullmatch(r"-?\d+", s):
+        n = int(s)
+        if not (1 <= n <= len(ids) or -len(ids) <= n <= -1):
+            raise SelectionError(f"spectrum {n}: the series has {len(ids)} (1 to {len(ids)}, "
+                                 f"or -1 for the last)")
+        return n - 1 if n > 0 else len(ids) + n
+    times = spectrum_times(ids)
+    if times is None:
+        raise SelectionError(f"spectrum {text!r}: not an id of the series, nor a number from 1 "
+                             f"to {len(ids)}")
+    t = _moment(s, times, end=False)
+    return int(np.argmin(np.abs(times - t)))

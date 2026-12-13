@@ -178,7 +178,7 @@ class TestPathWindow:
         assert "no implied path" in caplog.text
 
     def test_summary_names_the_path_window(self):
-        from plumeIR.output import _tracer_lines
+        from plumeIR.series.summary import _tracer_lines
         table, windows, params = _with_path_window()
         text = "\n".join(_tracer_lines(tracer_report(table, windows, params,
                                                       _geometry(None)), None))
@@ -189,7 +189,7 @@ class TestPathWindow:
 class TestSummaryAndWideTable:
 
     def test_summary_block(self):
-        from plumeIR.output import _tracer_lines
+        from plumeIR.series.summary import _tracer_lines
         table, windows, params = _setup()
         rep = tracer_report(table, windows, params, _geometry())
         ratios = {("CO2", "SO2"): SimpleNamespace(intercept=1.9e21),
@@ -200,7 +200,8 @@ class TestSummaryAndWideTable:
         assert "H2SO4_aq/SO2" not in text          # an aerosol has no mixing ratio
 
     def test_wide_table_gets_the_path_column(self, tmp_path: Path):
-        from plumeIR.output import WIDE_NAME, write_results
+        from plumeIR.series.names import WIDE_NAME
+        from plumeIR.series.folder import write_results
         table, windows, params = _setup()
         # A target so the wide table has rows.
         df = table.df.copy()
@@ -213,7 +214,8 @@ class TestSummaryAndWideTable:
         np.testing.assert_allclose(wide[COL_TRACER_PATH], L_TRUE, rtol=1e-10)
 
     def test_no_column_without_a_tracer(self, tmp_path: Path):
-        from plumeIR.output import WIDE_NAME, write_results
+        from plumeIR.series.names import WIDE_NAME
+        from plumeIR.series.folder import write_results
         table, *_ = _setup()
         df = table.df.copy()
         df.loc[df.parameter == "HCl", "is_target"] = True

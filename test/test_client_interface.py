@@ -32,7 +32,7 @@ def test_import_attaches_no_handlers(tmp_path):
     'plumeIR' logger, nothing on the root logger, and no ~/.plumeIR log file.
     """
     code = (
-        "import logging, plumeIR, plumeIR.pipeline\n"
+        "import logging, plumeIR, plumeIR.series.prepare\n"
         "h = logging.getLogger('plumeIR').handlers\n"
         "print(len(h), all(isinstance(x, logging.NullHandler) for x in h),"
         " len(logging.getLogger().handlers))\n"
@@ -80,13 +80,31 @@ def test_plot_spectrum_draws_into_given_axes():
     n_before = len(plt.get_fignums())
     out = plot_spectrum(spec, ax, color="r")
 
-    assert out is ax
+    assert out == (fig, ax)
     assert len(plt.get_fignums()) == n_before        # no figure created
     assert len(ax.lines) == 1
     np.testing.assert_array_equal(ax.lines[0].get_xdata(), wn)
     assert ax.get_xlim() == (wn.max(), wn.min())      # wavenumber descending
     assert ax.get_ylabel().startswith("Radiance")
     assert "plume_0001.spc" in ax.get_title()
+
+
+def test_plot_spectrum_without_axes_makes_its_own_figure():
+    """``ax=None``: a new Figure at the spectrum size, never a pyplot one."""
+    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
+    from plumeIR.plotting import plot_spectrum
+    from plumeIR.plotting.style import SPECTRUM_SIZE
+    from plumeIR.spectra import Spectrum, SpectrumType
+
+    wn = np.linspace(2400.0, 2550.0, 50)
+    spec = Spectrum(x=wn, y=np.ones_like(wn), x_unit="wn", timestamp=None,
+                    filename=None, spec_type=SpectrumType.SBM)
+    n_before = len(plt.get_fignums())
+    fig, ax = plot_spectrum(spec)
+    assert isinstance(fig, Figure) and ax.figure is fig
+    assert tuple(fig.get_size_inches()) == SPECTRUM_SIZE
+    assert len(plt.get_fignums()) == n_before
 
 
 # =============================================================================

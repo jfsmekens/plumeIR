@@ -1,22 +1,22 @@
 """
 Plots of the multi-gas composition (``plumeIR.analysis.components``).
 
-Drawing functions take an ``Axes`` and draw into it; no figures, no
-``pyplot``.
+Plot functions follow the plot contract (:mod:`plumeIR.plotting`): library data in, ``ax=None`` draws a new figure, ``(fig, ax)`` returned,
+no pyplot.
 
-- :func:`draw_moving_composition`: one gas's ratio to the reference from
-  the moving rank-1 fit, against time, with its jackknife band.
-- :func:`draw_rank_table`: the χ² each added component removes, against
+- :func:`plot_moving_composition`: one gas's ratio to the reference from
+  the moving rank-1 fit, against time, with its ±1σ band.
+- :func:`plot_rank`: the χ² each added component removes, against
   what noise alone would remove.
-- :func:`draw_residuals`: one gas's normalised rank-1 residuals against
+- :func:`plot_residuals`: one gas's normalised rank-1 residuals against
   time.
-- :func:`draw_ratio_estimates`: one gas's ratio by several estimators,
+- :func:`plot_ratio_estimates`: one gas's ratio by several estimators,
   side by side.
-- :func:`draw_composition_donut`: a series' molar composition as a donut,
+- :func:`plot_composition_donut`: a series' molar composition as a donut,
   the whole to scale outside and the trace gases split out on an inner
   ring, every slice labelled with its gas and percentage (developer,
   2026-11-16: trace gases are invisible as slices of one ring).
-- :func:`draw_stacked_fractions`: the molar fractions against time, stacked,
+- :func:`plot_stacked_fractions`: the molar fractions against time, stacked,
   on a log axis by default (developer, 2026-11-16).
 
 Molar fractions are of the gases considered only: a gas not fitted as a
@@ -35,7 +35,10 @@ import pandas as pd
 from matplotlib.colors import to_rgb
 from matplotlib.ticker import MaxNLocator
 
-from plumeIR._style import ANNOTATION_SIZE, MARKERS, discrete_colors, lighten
+from plumeIR.plotting.style import (
+    ANNOTATION_SIZE, MARKERS, PANEL_SIZE, SPECTRUM_SIZE, axes_or_new, discrete_colors, lighten,
+    style_context,
+)
 from plumeIR.constants import PLOT_COLORS
 from plumeIR.analysis.data import is_mass_only
 from plumeIR.labels import pretty
@@ -46,28 +49,28 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
 
     from plumeIR.analysis.components import Composition, MovingComposition
 
 
-def draw_moving_composition(
-    ax: "Axes",
+def plot_moving_composition(
     mc: "MovingComposition",
     gas: str,
     *,
+    ax: "Axes | None" = None,
     time: str = "clock",
     t0: pd.Timestamp | None = None,
     color=None,
     linestyle: str = "-",
     label: str | None = None,
     band: bool = True,
-) -> None:
+) -> tuple["Figure", "Axes"]:
     """
     The ratio of ``gas`` to the reference from a moving rank-1 fit.
 
     Parameters
     ----------
-    ax : Axes
     mc : MovingComposition
     gas : str
     time : {'clock', 'elapsed'}
@@ -75,61 +78,91 @@ def draw_moving_composition(
     color, linestyle, label
         Line style; the label defaults to ``'<width> all gases'``.
     band : bool
-        Draw the ±1σ jackknife band (where computed).
+        Draw the ±1σ band (where computed).
+    ax : Axes or None
+        Draws on it; a new figure if ``None``.
+
+    Returns
+    -------
+    (Figure, Axes)
     """
-    color = discrete_colors(1)[0] if color is None else color
-    t = mc.table
-    x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
-    v, e = mc.ratio(gas)
-    xb, vb, eb = break_segments(x, t["segment"].to_numpy(), v, e)
-    unit = f"{mc.width:g} min" if mc.unit == "minutes" else f"{mc.width:g} spectra"
-    if band and np.isfinite(eb).any():
-        ax.fill_between(xb, vb - eb, vb + eb, color=lighten(color, 0.5), alpha=0.35, lw=0,
-                        zorder=1)
-    ax.plot(xb, vb, color=color, ls=linestyle, lw=0.9, zorder=2,
-            label=label if label is not None else f"{unit}, all gases")
-    ax.set_ylabel(ratio_label(gas, mc.reference, mc.excess, is_mass_only(gas)))
-    format_time_axis(ax, time, per_minute)
+    with style_context():
+        fig, ax = axes_or_new(ax, SPECTRUM_SIZE)
+        color = discrete_colors(1)[0] if color is None else color
+        t = mc.table
+        x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
+        v, e = mc.ratio(gas)
+        xb, vb, eb = break_segments(x, t["segment"].to_numpy(), v, e)
+        unit = f"{mc.width:g} min" if mc.unit == "minutes" else f"{mc.width:g} spectra"
+        if band and np.isfinite(eb).any():
+            ax.fill_between(xb, vb - eb, vb + eb, color=lighten(color, 0.5), alpha=0.35, lw=0,
+                            zorder=1)
+        ax.plot(xb, vb, color=color, ls=linestyle, lw=0.9, zorder=2,
+                label=label if label is not None else f"{unit}, all gases")
+        ax.set_ylabel(ratio_label(gas, mc.reference, mc.excess, is_mass_only(gas)))
+        format_time_axis(ax, time, per_minute)
+        return fig, ax
 
 
-def draw_rank_table(ax: "Axes", table: pd.DataFrame, *, color=None, label: str | None = None,
-                    offset: float = 0.0) -> None:
+def plot_rank(
+    table: pd.DataFrame,
+    *,
+    ax: "Axes | None" = None,
+    color=None,
+    label: str | None = None,
+    offset: float = 0.0,
+) -> tuple["Figure", "Axes"]:
     """
     The χ² each added component removes (bars), against the parameters it
     adds (what noise alone would remove; markers).
 
     Parameters
     ----------
-    ax : Axes
     table : pandas.DataFrame
         From :func:`~plumeIR.analysis.components.rank_table`.
     color, label
         Style of the bars.
     offset : float
         Horizontal shift of the bars, to set several tables side by side.
+    ax : Axes or None
+        Draws on it; a new figure if ``None``.
+
+    Returns
+    -------
+    (Figure, Axes)
     """
-    color = discrete_colors(1)[0] if color is None else color
-    t = table.dropna(subset=["delta_chi2"])
-    k = t.index.to_numpy(float) + offset
-    ax.bar(k, t["delta_chi2"], width=0.35, color=lighten(color, 0.2), label=label, zorder=2)
-    ax.plot(k, t["delta_dof"], "_", ms=16, mew=2.0, color="k", zorder=3)
-    for ki, d, n in zip(k, t["delta_chi2"], t["delta_dof"]):
-        ax.text(ki, d, f"{d / n:.3g}×", ha="center", va="bottom", fontsize=ANNOTATION_SIZE)
-    ax.set_yscale("log")
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    ax.set_xlabel("Component added (rank)")
-    ax.set_ylabel(r"$\chi^2$ removed")
+    with style_context():
+        fig, ax = axes_or_new(ax, PANEL_SIZE)
+        color = discrete_colors(1)[0] if color is None else color
+        t = table.dropna(subset=["delta_chi2"])
+        k = t.index.to_numpy(float) + offset
+        ax.bar(k, t["delta_chi2"], width=0.35, color=lighten(color, 0.2), label=label, zorder=2)
+        ax.plot(k, t["delta_dof"], "_", ms=16, mew=2.0, color="k", zorder=3)
+        for ki, d, n in zip(k, t["delta_chi2"], t["delta_dof"]):
+            ax.text(ki, d, f"{d / n:.3g}×", ha="center", va="bottom", fontsize=ANNOTATION_SIZE)
+        ax.set_yscale("log")
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.set_xlabel("Component added (rank)")
+        ax.set_ylabel(r"$\chi^2$ removed")
+        return fig, ax
 
 
-def draw_residuals(ax: "Axes", residuals: pd.DataFrame, times: pd.DatetimeIndex, gas: str, *,
-                   time: str = "clock", segment: np.ndarray | None = None, color=None) -> None:
+def plot_residuals(
+    residuals: pd.DataFrame,
+    times: pd.DatetimeIndex,
+    gas: str,
+    *,
+    ax: "Axes | None" = None,
+    time: str = "clock",
+    segment: np.ndarray | None = None,
+    color=None,
+) -> tuple["Figure", "Axes"]:
     """
     One gas's normalised residuals against time, with ±1 (the errors' own
     scale) and the residuals' rms marked.
 
     Parameters
     ----------
-    ax : Axes
     residuals : pandas.DataFrame
         From :func:`~plumeIR.analysis.components.normalised_residuals`.
     times : pandas.DatetimeIndex
@@ -139,44 +172,62 @@ def draw_residuals(ax: "Axes", residuals: pd.DataFrame, times: pd.DatetimeIndex,
     segment : numpy.ndarray or None
         Breaks the line between segments.
     color
+    ax : Axes or None
+        Draws on it; a new figure if ``None``.
+
+    Returns
+    -------
+    (Figure, Axes)
     """
-    color = discrete_colors(1)[0] if color is None else color
-    x, per_minute = time_values(times, time)
-    r = residuals[gas].to_numpy(float)
-    seg = np.zeros(len(r), int) if segment is None else segment
-    xb, rb = break_segments(x, seg, r)
-    ax.plot(xb, rb, color=color, lw=0.6)
-    ax.axhspan(-1, 1, color="0.85", zorder=0, lw=0)
-    rms = float(np.sqrt(np.nanmean(r ** 2)))
-    ax.text(0.995, 0.92, f"{pretty(gas)}: rms {rms:.2g}", transform=ax.transAxes, ha="right",
-            va="top", fontsize=ANNOTATION_SIZE + 1)
-    ax.set_ylabel("Residual / error")
-    format_time_axis(ax, time, per_minute)
+    with style_context():
+        fig, ax = axes_or_new(ax, SPECTRUM_SIZE)
+        color = discrete_colors(1)[0] if color is None else color
+        x, per_minute = time_values(times, time)
+        r = residuals[gas].to_numpy(float)
+        seg = np.zeros(len(r), int) if segment is None else segment
+        xb, rb = break_segments(x, seg, r)
+        ax.plot(xb, rb, color=color, lw=0.6)
+        ax.axhspan(-1, 1, color="0.85", zorder=0, lw=0)
+        rms = float(np.sqrt(np.nanmean(r ** 2)))
+        ax.text(0.995, 0.92, f"{pretty(gas)}: rms {rms:.2g}", transform=ax.transAxes, ha="right",
+                va="top", fontsize=ANNOTATION_SIZE + 1)
+        ax.set_ylabel("Residual / error")
+        format_time_axis(ax, time, per_minute)
+        return fig, ax
 
 
-def draw_ratio_estimates(ax: "Axes", estimates: Mapping[str, tuple[float, float]], *,
-                         color=None) -> None:
+def plot_ratio_estimates(estimates: Mapping[str, tuple[float, float]], *,
+                         ax: "Axes | None" = None,
+                         color=None) -> tuple["Figure", "Axes"]:
     """
     One gas's ratio by several estimators, as points with ±1σ.
 
     Parameters
     ----------
-    ax : Axes
     estimates : mapping of label → (ratio, error)
         In display order.
     color
+    ax : Axes or None
+        Draws on it; a new figure if ``None``.
+
+    Returns
+    -------
+    (Figure, Axes)
     """
-    color = discrete_colors(1)[0] if color is None else color
-    labels = list(estimates)
-    y = np.arange(len(labels))[::-1]
-    for i, (yi, lab) in enumerate(zip(y, labels)):
-        v, e = estimates[lab]
-        ax.errorbar(v, yi, xerr=e, fmt=MARKERS[i % len(MARKERS)], ms=4, color=color,
-                    ecolor=lighten(color, 0.3), elinewidth=0.9)
-    ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=8)
-    ax.xaxis.set_major_locator(MaxNLocator(4))
-    ax.grid(axis="y", visible=False)
+    with style_context():
+        fig, ax = axes_or_new(ax, PANEL_SIZE)
+        color = discrete_colors(1)[0] if color is None else color
+        labels = list(estimates)
+        y = np.arange(len(labels))[::-1]
+        for i, (yi, lab) in enumerate(zip(y, labels)):
+            v, e = estimates[lab]
+            ax.errorbar(v, yi, xerr=e, fmt=MARKERS[i % len(MARKERS)], ms=4, color=color,
+                        ecolor=lighten(color, 0.3), elinewidth=0.9)
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels, fontsize=8)
+        ax.xaxis.set_major_locator(MaxNLocator(4))
+        ax.grid(axis="y", visible=False)
+        return fig, ax
 
 
 def gas_colors(gases: list[str]) -> dict[str, object]:
@@ -328,16 +379,16 @@ def _label_ring(ax: "Axes", wedges, texts: list[str], ring: str) -> None:
             row += 1
 
 
-def draw_composition_donut(
-    ax: "Axes",
+def plot_composition_donut(
     c: "Composition",
     *,
+    ax: "Axes | None" = None,
     threshold: float | str = "auto",
     colors: dict | None = None,
     legend: bool = False,
     mass: bool = False,
     warn: bool = True,
-) -> None:
+) -> tuple["Figure", "Axes"]:
     """
     A series' molar (or mass) composition as a donut, trace species split out
     inside.
@@ -355,7 +406,6 @@ def draw_composition_donut(
 
     Parameters
     ----------
-    ax : Axes
     c : Composition
         From :func:`~plumeIR.analysis.components.composition`.
     threshold : float or 'auto'
@@ -363,13 +413,15 @@ def draw_composition_donut(
     colors : dict or None
         Gas → colour; the package colours when ``None``.
     legend : bool
-        Also list every gas with its share and jackknife error below the
+        Also list every gas with its share and its error below the
         donut (the labels carry no errors).
     mass : bool
         Mass fractions over every species, aerosols included, instead of
         molar fractions over the gases.
     warn : bool
         Log the species not drawn (below); they are named on the figure anyway.
+    ax : Axes or None
+        Draws on it; a new figure if ``None``.
 
     Notes
     -----
@@ -379,58 +431,67 @@ def draw_composition_donut(
     It is named with its fraction under the donut and logged; the tables
     keep it, and the other slices keep their fractions as computed, so the
     drawn ones add up to slightly more than 100%.
+
+    Returns
+    -------
+    (Figure, Axes)
     """
-    col, col_err = ("mass_fraction", "mass_fraction_err") if mass else ("fraction", "fraction_err")
-    t = c.ratios[np.isfinite(c.ratios[col])].sort_values(col, ascending=False)
-    t = t.rename(columns={col: "_f", col_err: "_e"})
-    negative = t[t["_f"] <= 0]
-    t = t[t["_f"] > 0]
-    if len(negative) and warn:
-        logger.warning("Composition donut: %s not drawn, fraction not positive (%s); "
-                       "the species falls as the plume rises",
-                       ", ".join(negative.index),
-                       ", ".join(_percent(f) for f in negative["_f"]))
-    colors = gas_colors(list(t.index)) if colors is None else colors
-    minor = minor_gases(t["_f"], threshold)
-    major = [g for g in t.index if g not in minor]
-    other = float(t.loc[minor, "_f"].sum()) if minor else 0.0
-    values = list(t.loc[major, "_f"]) + ([other] if minor else [])
-    fills = [colors[g] for g in major] + ([OTHER_COLOR] if minor else [])
-    wo, _ = ax.pie(values, radius=_OUTER_R, colors=fills, startangle=90, counterclock=False,
-                   wedgeprops=dict(width=_OUTER_W, edgecolor="white", linewidth=0.8))
-    texts = [f"{pretty(g)}\n{_percent(t.loc[g, '_f'])}" for g in major]
-    if minor:
-        texts.append(f"other\n{_percent(other)}")
-    _label_ring(ax, wo, texts, "outer")
-    handles, names = list(wo[:len(major)]), list(major)
-    if minor:
-        share = t.loc[minor, "_f"].to_numpy(float) / other
-        wi, _ = ax.pie(share, radius=_INNER_R, colors=[colors[g] for g in minor], startangle=90,
-                       counterclock=False,
-                       wedgeprops=dict(width=_INNER_W, edgecolor="white", linewidth=0.8))
-        _label_ring(ax, wi, [f"{pretty(g)}\n{_percent(t.loc[g, '_f'])}" for g in minor],
-                    "inner")
-        ax.text(0, 0, f"other\n{_percent(other)}", ha="center", va="center",
-                fontsize=ANNOTATION_SIZE + 2, color="0.3", linespacing=1.2)
-        handles += list(wi)
-        names += minor
-    ax.set_aspect("equal")
-    ax.set_xlim(-1.45, 1.45)
-    ax.set_ylim(-1.25, 1.25)
-    if len(negative):
-        ax.text(0, -1.22, "not drawn (falls as the plume rises): "
-                + ", ".join(f"{pretty(g)} {_percent(f)}" for g, f in negative["_f"].items()),
-                ha="center", va="bottom", fontsize=ANNOTATION_SIZE, color="0.3")
-    if legend:
-        ax.legend(handles, [f"{pretty(g)}  {_percent(t.loc[g, '_f'], t.loc[g, '_e'])}"
-                            for g in names], loc="upper center", bbox_to_anchor=(0.5, 0.0),
-                  ncol=2, frameon=False, fontsize=ANNOTATION_SIZE + 1, handlelength=1.0)
+    with style_context():
+        fig, ax = axes_or_new(ax, PANEL_SIZE)
+        col, col_err = (("mass_fraction", "mass_fraction_err") if mass
+                        else ("fraction", "fraction_err"))
+        t = c.ratios[np.isfinite(c.ratios[col])].sort_values(col, ascending=False)
+        t = t.rename(columns={col: "_f", col_err: "_e"})
+        negative = t[t["_f"] <= 0]
+        t = t[t["_f"] > 0]
+        if len(negative) and warn:
+            logger.warning("Composition donut: %s not drawn, fraction not positive (%s); "
+                           "the species falls as the plume rises",
+                           ", ".join(negative.index),
+                           ", ".join(_percent(f) for f in negative["_f"]))
+        colors = gas_colors(list(t.index)) if colors is None else colors
+        minor = minor_gases(t["_f"], threshold)
+        major = [g for g in t.index if g not in minor]
+        other = float(t.loc[minor, "_f"].sum()) if minor else 0.0
+        values = list(t.loc[major, "_f"]) + ([other] if minor else [])
+        fills = [colors[g] for g in major] + ([OTHER_COLOR] if minor else [])
+        wo, _ = ax.pie(values, radius=_OUTER_R, colors=fills, startangle=90, counterclock=False,
+                       wedgeprops=dict(width=_OUTER_W, edgecolor="white", linewidth=0.8))
+        texts = [f"{pretty(g)}\n{_percent(t.loc[g, '_f'])}" for g in major]
+        if minor:
+            texts.append(f"other\n{_percent(other)}")
+        _label_ring(ax, wo, texts, "outer")
+        handles, names = list(wo[:len(major)]), list(major)
+        if minor:
+            share = t.loc[minor, "_f"].to_numpy(float) / other
+            wi, _ = ax.pie(share, radius=_INNER_R, colors=[colors[g] for g in minor],
+                           startangle=90,
+                           counterclock=False,
+                           wedgeprops=dict(width=_INNER_W, edgecolor="white", linewidth=0.8))
+            _label_ring(ax, wi, [f"{pretty(g)}\n{_percent(t.loc[g, '_f'])}" for g in minor],
+                        "inner")
+            ax.text(0, 0, f"other\n{_percent(other)}", ha="center", va="center",
+                    fontsize=ANNOTATION_SIZE + 2, color="0.3", linespacing=1.2)
+            handles += list(wi)
+            names += minor
+        ax.set_aspect("equal")
+        ax.set_xlim(-1.45, 1.45)
+        ax.set_ylim(-1.25, 1.25)
+        if len(negative):
+            ax.text(0, -1.22, "not drawn (falls as the plume rises): "
+                    + ", ".join(f"{pretty(g)} {_percent(f)}" for g, f in negative["_f"].items()),
+                    ha="center", va="bottom", fontsize=ANNOTATION_SIZE, color="0.3")
+        if legend:
+            ax.legend(handles, [f"{pretty(g)}  {_percent(t.loc[g, '_f'], t.loc[g, '_e'])}"
+                                for g in names], loc="upper center", bbox_to_anchor=(0.5, 0.0),
+                      ncol=2, frameon=False, fontsize=ANNOTATION_SIZE + 1, handlelength=1.0)
+        return fig, ax
 
 
-def draw_stacked_fractions(
-    ax: "Axes",
+def plot_stacked_fractions(
     mc: "MovingComposition",
     *,
+    ax: "Axes | None" = None,
     order: list[str] | None = None,
     log: bool = True,
     floor: float | None = None,
@@ -441,7 +502,7 @@ def draw_stacked_fractions(
     alpha: float = STACK_ALPHA,
     errors: bool = True,
     mass: bool = False,
-) -> None:
+) -> tuple["Figure", "Axes"]:
     """
     The molar fractions (or with ``mass`` the mass fractions) against time,
     stacked to 1.
@@ -458,14 +519,13 @@ def draw_stacked_fractions(
 
     Bands are half transparent (``alpha``), so the grid shows through, and
     each upper edge is a white line.  With ``errors``, the edge sits on a
-    ±1σ strip in the gas's colour darkened (the jackknife error of the
+    ±1σ strip in the gas's colour darkened (the error of the
     cumulative fraction, :meth:`MovingComposition.cumulative_fraction`,
     not of the gas alone); on a log axis the strip's width is a relative
     error, the same at every level (developer, 2026-11-16).
 
     Parameters
     ----------
-    ax : Axes
     mc : MovingComposition
     order : list of str or None
         Bottom to top; by median fraction, smallest first, when ``None``.
@@ -476,7 +536,7 @@ def draw_stacked_fractions(
         power of ten below the smallest species' 5th percentile, counting
         only fractions above :data:`NUMERICAL_ZERO`.
     time, t0
-        As for :func:`draw_moving_composition`.
+        As for :func:`plot_moving_composition`.
     colors : dict or None
         Gas → colour; the package colours when ``None``.
     legend : bool
@@ -484,56 +544,65 @@ def draw_stacked_fractions(
     alpha : float
         Opacity of the bands.
     errors : bool
-        Draw the ±1σ strip of each edge (when the jackknife was computed).
+        Draw the ±1σ strip of each edge (where its error is known).
     mass : bool
         Mass fractions over every species, aerosols included; molar over
         the gases otherwise.
+    ax : Axes or None
+        Draws on it; a new figure if ``None``.
+
+    Returns
+    -------
+    (Figure, Axes)
     """
-    members = mc.gases if mass else mc.molar_species
-    if order is None:
-        med = {g: np.nanmedian(mc.fraction(g, mass)[0]) for g in members}
-        order = sorted(members, key=lambda g: med[g])
-    colors = gas_colors(list(order)) if colors is None else colors
-    t = mc.table
-    x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
-    F = np.column_stack([mc.fraction(g, mass)[0] for g in order])
-    cum, cum_err = mc.cumulative_fraction(list(order), mass)
-    if log:
-        if floor is None:
-            # The power of ten below the smallest species' typical level,
-            # ignoring values at numerical zero (an aerosol between events
-            # fits to ~1e-24, which would stretch the axis over decades).
-            levels = [np.nanpercentile(f[f > NUMERICAL_ZERO], 5) for f in F.T
-                      if np.any(f > NUMERICAL_ZERO)]
-            smallest = min(levels) if levels else np.nan
-            floor = 10.0 ** np.floor(np.log10(smallest)) if np.isfinite(smallest) \
-                and smallest > 0 else 1e-6
-        base = floor
-    else:
-        base = 0.0
-    seg = t["segment"].to_numpy()
-    lower = np.full(len(t), base)
-    handles = []
-    for k, g in enumerate(order):
-        upper = cum[:, k]
-        xb, lb, ub = break_segments(x, seg, lower, upper)
-        handles.append(ax.fill_between(xb, lb, ub, color=colors[g], alpha=alpha, lw=0,
-                                       label=pretty(g)))
-        if k < len(order) - 1:                 # the top edge is 1 by construction
-            if errors and np.isfinite(cum_err[:, k]).any():
-                _, eb = break_segments(x, seg, cum_err[:, k])
-                ax.fill_between(xb, np.maximum(ub - eb, base if log else 0.0), ub + eb,
-                                color=_darken(colors[g], STRIP_DARKEN), alpha=STRIP_ALPHA,
-                                lw=0, zorder=2)
-            ax.plot(xb, ub, color="white", lw=EDGE_LW, zorder=3)
-        lower = upper
-    if log:
-        ax.set_yscale("log")
-        ax.set_ylim(base, 1.0)
-    else:
-        ax.set_ylim(0.0, 1.0)
-    ax.set_ylabel(f"{'Mass' if mass else 'Molar'} fraction (stacked)")
-    if legend:
-        ax.legend(handles[::-1], [h.get_label() for h in handles[::-1]], loc="center left",
-                  bbox_to_anchor=(1.0, 0.5), frameon=False, fontsize=ANNOTATION_SIZE + 1)
-    format_time_axis(ax, time, per_minute)
+    with style_context():
+        fig, ax = axes_or_new(ax, SPECTRUM_SIZE)
+        members = mc.gases if mass else mc.molar_species
+        if order is None:
+            med = {g: np.nanmedian(mc.fraction(g, mass)[0]) for g in members}
+            order = sorted(members, key=lambda g: med[g])
+        colors = gas_colors(list(order)) if colors is None else colors
+        t = mc.table
+        x, per_minute = time_values(pd.DatetimeIndex(t["time"]), time, t0)
+        F = np.column_stack([mc.fraction(g, mass)[0] for g in order])
+        cum, cum_err = mc.cumulative_fraction(list(order), mass)
+        if log:
+            if floor is None:
+                # The power of ten below the smallest species' typical level,
+                # ignoring values at numerical zero (an aerosol between events
+                # fits to ~1e-24, which would stretch the axis over decades).
+                levels = [np.nanpercentile(f[f > NUMERICAL_ZERO], 5) for f in F.T
+                          if np.any(f > NUMERICAL_ZERO)]
+                smallest = min(levels) if levels else np.nan
+                floor = 10.0 ** np.floor(np.log10(smallest)) if np.isfinite(smallest) \
+                    and smallest > 0 else 1e-6
+            base = floor
+        else:
+            base = 0.0
+        seg = t["segment"].to_numpy()
+        lower = np.full(len(t), base)
+        handles = []
+        for k, g in enumerate(order):
+            upper = cum[:, k]
+            xb, lb, ub = break_segments(x, seg, lower, upper)
+            handles.append(ax.fill_between(xb, lb, ub, color=colors[g], alpha=alpha, lw=0,
+                                           label=pretty(g)))
+            if k < len(order) - 1:                 # the top edge is 1 by construction
+                if errors and np.isfinite(cum_err[:, k]).any():
+                    _, eb = break_segments(x, seg, cum_err[:, k])
+                    ax.fill_between(xb, np.maximum(ub - eb, base if log else 0.0), ub + eb,
+                                    color=_darken(colors[g], STRIP_DARKEN), alpha=STRIP_ALPHA,
+                                    lw=0, zorder=2)
+                ax.plot(xb, ub, color="white", lw=EDGE_LW, zorder=3)
+            lower = upper
+        if log:
+            ax.set_yscale("log")
+            ax.set_ylim(base, 1.0)
+        else:
+            ax.set_ylim(0.0, 1.0)
+        ax.set_ylabel(f"{'Mass' if mass else 'Molar'} fraction (stacked)")
+        if legend:
+            ax.legend(handles[::-1], [h.get_label() for h in handles[::-1]], loc="center left",
+                      bbox_to_anchor=(1.0, 0.5), frameon=False, fontsize=ANNOTATION_SIZE + 1)
+        format_time_axis(ax, time, per_minute)
+        return fig, ax

@@ -21,9 +21,10 @@ gas's own detection limit, not a fraction of the series' range, which would
 call the least-plume spectra of a series filled with plume "out of plume"; a
 segment needs :data:`MIN_BACKGROUND_POINTS` out-of-plume spectra; where none
 has enough (a plume over the whole series, as on both solar sets of
-2021-08-12) no background and no ΔX are given, and the ratio to the plume
-gas is the pooled ratio alone (one slope, an intercept per window), which
-does not need the background.  Every Xgas needs the sun at least
+2021-08-12) no background and no ΔX are given; the ratio of a total-column
+gas to the plume gas then follows the ambient column's drift on the series
+line, and only the pooled ratio (one slope, an intercept per window; the
+analysis's ``pooled`` option since 2026-12-12) is free of it.  Every Xgas needs the sun at least
 ``min_visible`` visible, in the visible-fraction range of its own window
 (MIR or NIR, :func:`plumeIR.ephemeris.visible_range`), because every column
 falls when the sun is partly covered (a common-mode scale error),
@@ -278,7 +279,7 @@ def read_observations(results_dir: str | Path) -> pd.DataFrame:
     ``spectrum_id`` (as text).  The names of older results folders are read
     (:data:`COL_VISIBLE_LEGACY`).  Empty for a series without them.
     """
-    from plumeIR.output import WIDE_NAME
+    from plumeIR.series.names import WIDE_NAME
 
     path = Path(results_dir) / WIDE_NAME
     if not path.is_file():
@@ -438,7 +439,9 @@ def xgas_table(results, comp: CompositionTable, observations: pd.DataFrame | Non
                          f"{settings.plume_sigma:g}σ everywhere"
                          + (f" or ≥ {settings.plume_max:.3g}" if settings.plume_max else "")
                          + f"; {reference} {np.nanmin(plume):.3g}-{np.nanmax(plume):.3g}): "
-                         "no background, no ΔX; quote the pooled ratio")
+                         "no background, no ΔX: a total-column gas's series line then "
+                         "carries the ambient column's drift; the pooled ratio "
+                         "(plumeIR analyse --pooled) does not")
 
     t = comp.seconds()
     rows = df[(df[COL_KIND] == "GAS_ATM") & df[COL_DRY_AIR].notna()]
@@ -485,7 +488,7 @@ def apply_xgas(comp: CompositionTable, xt: XgasTable) -> CompositionTable:
       for a total column a 2% loss is ~3e20 molec cm⁻² of CO2 against a
       plume of ~1e19, so it would dominate the scatter of any ratio
       (measured on the synthetic series of ``test/test_xgas.py``: CO2/SO2 861
-      by York on the excess and 11 434 pooled, against a true 5).
+      by ODR on the excess and 11 434 pooled, against a true 5).
     - **Airmass:** the column becomes ``SCD − X̄·C_dry·m``, ``X̄`` the median
       valid Xgas of the series.  The ambient slant column follows the airmass
       ``m`` within every window, which an intercept per window (the pooled

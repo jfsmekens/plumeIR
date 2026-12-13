@@ -1,6 +1,6 @@
 """
 Weighted low-rank fit of a value matrix: maximum-likelihood PCA (Wentzell
-et al. 1997), the engine of the all-species composition
+et al. 1997), the engine of the all-gas composition
 (:mod:`plumeIR.analysis.components`).
 
 Each row (spectrum) ``x_i`` of ``p`` values (species) is modelled as
@@ -15,7 +15,7 @@ minimises ``S = Σ_i r_iᵀ Σ_i⁻¹ r_i`` (``r_i`` the residual vector of row
 ``i``) over everything: total least squares weighted by every value's error.
 ``Σ_i`` is diagonal (``σ_ij²``) for independent errors, or carries a
 correlation between species (``corr``; for species fitted in one spectral
-window, from the fit covariance).  For two species and rank 1 it is York's
+window, from the fit covariance).  For two species and rank 1 it is the ODR's
 line (:func:`plumeIR.regression.york_fit` /
 :func:`~plumeIR.regression.york_fit_grouped`), whose ratio is ``v₂/v₁``.
 :func:`fit_offsets` is rank 0, the offsets alone.
@@ -27,7 +27,7 @@ species are coupled and the loadings are one joint system, the offsets
 eliminated exactly, :func:`_loadings_correlated`); each step lowers ``S``.
 Nothing here knows about gases, series or tables: it takes arrays.
 
-Validated (2026-11-16/18, synthetic and validation data): two species equal York to 3e-10 (5e-10 with correlated errors); the
+Validated (2026-11-16/18, synthetic and validation data): two species equal ODR to 3e-10 (5e-10 with correlated errors); the
 correlated path at negligible correlation equals the diagonal one to 2e-12.
 
 References
@@ -292,7 +292,7 @@ def fit_components(
     n_values = int(Vu.sum())
     # Parameters: scores m·k, loadings p·k less the k² of a rotation, and
     # offsets p per group less k (an offset can trade against the scores
-    # along each component).  For p = 2, k = 1 this is York's n − 2 (one
+    # along each component).  For p = 2, k = 1 this is the ODR's n − 2 (one
     # group) or n − groups − 1 (york_fit_grouped).
     n_offsets = 0 if intercept == "none" else n_groups * (p - rank)
     dof = n_values - (m * rank + p * rank - rank * rank + n_offsets)
@@ -425,3 +425,159 @@ def fit_offsets(
         R, dof = Z - A, n_values - n_groups * p
     S = float(np.sum(W * R ** 2)) if corr is None else chi2_correlated(R, W)
     return S, int(dof)
+
+
+# =============================================================================
+# Formal errors of a rank-1 fit
+# =============================================================================
+
+#: Relative cut of the pseudo-inverse in :func:`_profiled_chi2`.
+_PINV_RCOND = 1e-9
+
+
+def _profiled_chi2(v: np.ndarray, Z: np.ndarray, W: np.ndarray, g: np.ndarray | None,
+                   n_groups: int) -> float:
+    """
+    ``S`` minimised over every row's score and every group's offsets, for a
+    fixed rank-1 direction ``v`` (scaled units).
+
+    Given ``v``, row ``i``'s best score leaves the residual
+    ``(z_i − a)ᵀ Q_i (z_i − a)``, ``Q_i = W_i − W_i v vᵀ W_i / (vᵀ W_i v)``
+    (the weight of what ``v`` cannot explain); the group's best offset is then
+    ``a_g = (Σ Q_i)⁺ Σ Q_i z_i`` (pseudo-inverse: an offset along ``v`` trades
+    against the scores, as the degrees of freedom of :func:`fit_components`
+    allow for).
+    """
+    Wv = np.einsum("ijl,l->ij", W, v)
+    s = np.einsum("ij,j->i", Wv, v)
+    s = np.where(s > 0, s, np.inf)
+    Q = W - Wv[:, :, None] * Wv[:, None, :] / s[:, None, None]
+    Qz = np.einsum("ijl,il->ij", Q, Z)
+    S = float(np.einsum("ij,ij->", Z, Qz))
+    if g is None:
+        return S
+    p = Z.shape[1]
+    Qg = np.zeros((n_groups, p, p))
+    np.add.at(Qg, g, Q)
+    qg = np.zeros((n_groups, p))
+    np.add.at(qg, g, Qz)
+    # ΣQ_i is singular along v by construction; a cut well above round-off
+    # keeps that direction out (the default cut keeps it at some v).
+    a = np.einsum("gjl,gl->gj", np.linalg.pinv(Qg, rcond=_PINV_RCOND, hermitian=True), qg)
+    return S - float(np.einsum("gj,gj->", qg, a))
+
+
+def _hessian(f, x: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Central-difference Hessian of ``f`` at ``x`` with steps ``h``."""
+    n = x.size
+    H = np.empty((n, n))
+    f0 = f(x)
+    e = np.eye(n) * h
+    for a in range(n):
+        H[a, a] = (f(x + e[a]) - 2.0 * f0 + f(x - e[a])) / h[a] ** 2
+        for b in range(a):
+            H[a, b] = H[b, a] = (f(x + e[a] + e[b]) - f(x + e[a] - e[b])
+                                 - f(x - e[a] + e[b]) + f(x - e[a] - e[b])) / (4.0 * h[a] * h[b])
+    return H
+
+
+def ratio_covariance(
+    X: np.ndarray,
+    E: np.ndarray,
+    fit: ComponentFit,
+    reference: int,
+    *,
+    groups: np.ndarray | None = None,
+    corr: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Formal covariance of a rank-1 fit's ratios to one column.
+
+    The ratios ``ρ_j = v_j / v_ref`` are the fit's only parameters of
+    interest; every row's score and every group's offsets are nuisance
+    parameters, which :func:`_profiled_chi2` eliminates exactly.  The
+    covariance is ``2 H⁻¹``, ``H`` the Hessian of the profiled ``S`` in the
+    ratios (central differences, steps of about one standard error, set by a
+    first pass).  It assumes the errors are honest: scale it by
+    ``max(reduced χ², 1)`` for errors that understate the scatter, as an ODR
+    error is scaled by its MSWD.  For two columns it is the ODR's (York et
+    al. 2004) internal slope variance.
+
+    Parameters
+    ----------
+    X, E : numpy.ndarray
+        As given to :func:`fit_components` for ``fit``.
+    fit : ComponentFit
+        Rank 1.
+    reference : int
+        Column the ratios are to.
+    groups, corr
+        As given to :func:`fit_components`.
+
+    Returns
+    -------
+    ratios : numpy.ndarray
+        Shape ``(p,)``, 1 at ``reference``, in the columns' own units.
+    cov : numpy.ndarray
+        Shape ``(p, p)``; zero row and column at ``reference``; NaN when the
+        Hessian is not positive definite.
+
+    Raises
+    ------
+    PlumeIRError
+        For a fit of rank other than 1, or a reference outside the columns.
+    """
+    if fit.rank != 1:
+        raise PlumeIRError(f"ratio_covariance needs a rank-1 fit, got rank {fit.rank}")
+    X = np.asarray(X, dtype=float)
+    E = np.asarray(E, dtype=float)
+    p = X.shape[1]
+    if not 0 <= reference < p:
+        raise PlumeIRError(f"reference must be a column in [0, {p - 1}], got {reference}")
+    used = fit.used
+    Xu, Eu = X[used], E[used]
+    Vu = np.isfinite(Xu) & np.isfinite(Eu) & (Eu > 0)
+    scale = np.array([np.median(Eu[Vu[:, j], j]) if Vu[:, j].any() else 1.0 for j in range(p)])
+    Z = np.where(Vu, Xu / scale, 0.0)
+    if corr is None:
+        W = np.einsum("ij,jk->ijk", np.where(Vu, (scale / np.where(Vu, Eu, 1.0)) ** 2, 0.0),
+                      np.eye(p))
+    else:
+        Cu = np.nan_to_num(np.asarray(corr, dtype=float)[used], nan=0.0)
+        Cu[:, np.arange(p), np.arange(p)] = 1.0
+        Cu = _positive_definite(0.5 * (Cu + Cu.transpose(0, 2, 1)))
+        W = _weight_matrices(np.where(Vu, Eu / scale, 1.0), Cu, Vu)
+    if fit.intercept == "none":
+        g, n_groups = None, 0
+    else:
+        if groups is None:
+            raise PlumeIRError(f"intercept={fit.intercept!r} needs groups")
+        _, g = np.unique(np.asarray(groups)[used], return_inverse=True)
+        n_groups = int(g.max()) + 1
+    v0 = fit.loadings[:, 0] / scale
+    free = np.arange(p) != reference
+    theta0 = v0[free] / v0[reference]
+
+    def S(theta: np.ndarray) -> float:
+        v = np.ones(p)
+        v[free] = theta
+        return _profiled_chi2(v, Z, W, g, n_groups)
+
+    cov_t = np.full((free.sum(), free.sum()), np.nan)
+    h = 1e-3 * np.maximum(np.abs(theta0), 1e-3)
+    for _ in range(2):
+        try:
+            cov_try = 2.0 * np.linalg.inv(_hessian(S, theta0, h))
+        except np.linalg.LinAlgError:
+            break
+        sd = np.sqrt(np.diag(cov_try))
+        if not np.all(np.isfinite(sd)) or np.any(np.diag(cov_try) <= 0):
+            break
+        cov_t, h = cov_try, sd
+    ratios = np.ones(p)
+    ratios[free] = theta0
+    D = scale / scale[reference]
+    ratios *= D
+    cov = np.zeros((p, p))
+    cov[np.ix_(free, free)] = cov_t * np.outer(D[free], D[free])
+    return ratios, cov

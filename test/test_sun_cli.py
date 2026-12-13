@@ -1,5 +1,5 @@
 """
-Tests for ``plumeIR sun`` (plumeIR.sun_cli) and the command line's early check
+Tests for ``plumeIR sun`` (plumeIR.cli.sun) and the command line's early check
 for the solar line spectrum.
 
 Run with:  pytest test/test_sun_cli.py -v
@@ -15,8 +15,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from plumeIR import __main__ as cli
-from plumeIR import sun_cli
+import plumeIR.cli.main as cli
+import plumeIR.cli.sun as sun_cli
+import plumeIR.series.sun_check as sun_check
 from plumeIR.config.objects import FitWindowConfig, LayerGeometry, SolarGeometry
 from plumeIR.exceptions import ReferenceComputationError
 from plumeIR.preprocess.sun_fraction import measure_sun_fraction
@@ -50,8 +51,8 @@ def _load(monkeypatch, start: datetime) -> None:
     geometry = SolarGeometry(obs_height=0.05, atm_path=Path("sas.atm"),
                              lat=63.8647, lon=-22.3233)
     fractions = measure_sun_fraction(spectra, [window], min_sun_fraction=0.2)
-    monkeypatch.setattr(sun_cli, "build_from_config", lambda c: {"geometry": geometry})
-    monkeypatch.setattr(sun_cli, "prepare_spectra", lambda cfg: (spectra, spectra, fractions))
+    monkeypatch.setattr(sun_check, "build_from_config", lambda c: {"geometry": geometry})
+    monkeypatch.setattr(sun_check, "prepare_spectra", lambda cfg: (spectra, spectra, fractions))
 
 
 def test_report_and_table(config, tmp_path, capsys):
@@ -82,7 +83,7 @@ def test_missing_atlas_is_reported_and_fails(config, tmp_path, monkeypatch, caps
 def test_other_geometry_refused(config, monkeypatch):
     layer = LayerGeometry(pathlength=1.0, atm_temp=290.0, atm_pres=1000.0,
                           plume_temp=450.0, plume_pres=1000.0)
-    monkeypatch.setattr(sun_cli, "build_from_config", lambda c: {"geometry": layer})
+    monkeypatch.setattr(sun_check, "build_from_config", lambda c: {"geometry": layer})
     assert sun_cli.main([str(config)]) == 1
 
 
@@ -93,10 +94,12 @@ def test_config_not_found(tmp_path):
 def test_run_checks_the_atlas_before_the_results_folder(config, tmp_path, monkeypatch):
     monkeypatch.setattr(solar_spectrum, "ATLAS_LOCATIONS", (tmp_path / "none.txt",))
     geometry = SolarGeometry(obs_height=0.05, atm_path=Path("sas.atm"))
-    monkeypatch.setattr(cli, "require_rfm", lambda: None)
-    monkeypatch.setattr(cli, "read_config", lambda p: {})
-    monkeypatch.setattr(cli, "resolve_config_paths", lambda raw, base: raw)
-    monkeypatch.setattr(cli, "build_from_raw", lambda raw, base_dir: {
+    import plumeIR.series.prepare as series_prepare
+    import plumeIR.series.run as series_run
+    monkeypatch.setattr(series_run, "require_rfm", lambda: None)
+    monkeypatch.setattr(series_prepare, "read_config", lambda p: {})
+    monkeypatch.setattr(series_prepare, "resolve_config_paths", lambda raw, base: raw)
+    monkeypatch.setattr(series_prepare, "build_from_raw", lambda raw, base_dir: {
         "geometry": geometry, "retrieval": SimpleNamespace(update_params=False)})
     out = tmp_path / "results"
     with pytest.raises(ReferenceComputationError, match="Download"):

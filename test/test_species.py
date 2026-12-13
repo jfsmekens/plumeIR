@@ -127,7 +127,8 @@ class TestResultsComponents:
     def test_in_the_wide_table(self, tmp_path):
         import pandas as pd
 
-        from plumeIR.output import WIDE_NAME, write_results
+        from plumeIR.series.names import WIDE_NAME
+        from plumeIR.series.folder import write_results
         write_results(self._table(), tmp_path)
         wide = pd.read_csv(tmp_path / WIDE_NAME, index_col=0)
         assert {"H2SO4_aq", "ASH", "H2SO4_aq[H2SO4]_g_m2", "H2SO4_aq[H2SO4]_molec_cm2"} <= set(

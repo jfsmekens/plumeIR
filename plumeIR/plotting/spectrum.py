@@ -1,21 +1,22 @@
 """
-Draw a single measured spectrum into a given Axes.
+Draw a single measured spectrum.
 
-Replaces the former ``Spectrum.plot`` method, which created its own figure and
-called ``plt.show()``: the library draws, the client (CLI layout, GUI window,
-script) owns figures, style and display.  Nothing here imports ``pyplot``.
+Replaces the former ``Spectrum.plot`` method, which called ``plt.show()``.
+Follows the plot contract (:mod:`plumeIR.plotting`): given no
+axes it makes its own figure (no pyplot) and returns ``(fig, ax)``.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from plumeIR._style import _add_top_axis
+from plumeIR.plotting.style import SPECTRUM_SIZE, add_top_axis, new_figure, style_context
 from plumeIR.constants import UNITS
 from plumeIR.spectra.spectrum import Spectrum, SpectrumType
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
 
 
 #: Radiance per wavenumber, house style (``Quantity [unit]``, upright units).
@@ -34,20 +35,21 @@ _Y_LABELS: dict[SpectrumType, str] = {
 
 def plot_spectrum(
     spectrum: Spectrum,
-    ax: "Axes",
+    ax: "Axes | None" = None,
     x_unit: str | None = None,
     title: str | None = None,
     **kwargs,
-) -> "Axes":
+) -> tuple["Figure", "Axes"]:
     """
-    Draw a spectrum into an existing Axes.
+    Draw a spectrum.
 
     Parameters
     ----------
     spectrum : Spectrum
         The spectrum to draw.
-    ax : matplotlib.axes.Axes
-        Axes to draw into.  Required: this function never creates a figure.
+    ax : matplotlib.axes.Axes or None
+        Axes to draw into; a new figure at the house spectrum size when
+        ``None``.
     x_unit : str or None
         ``'wn'`` or ``'wl'``.  If ``None``, uses the spectrum's native
         ``x_unit``.
@@ -58,9 +60,18 @@ def plot_spectrum(
 
     Returns
     -------
-    matplotlib.axes.Axes
-        The same ``ax``, for chaining.
+    fig : matplotlib.figure.Figure
+    ax : matplotlib.axes.Axes
     """
+    with style_context():
+        if ax is None:
+            ax = new_figure(SPECTRUM_SIZE).add_subplot()
+        _draw_spectrum(spectrum, ax, x_unit, title, **kwargs)
+    return ax.figure, ax
+
+
+def _draw_spectrum(spectrum: Spectrum, ax: "Axes", x_unit: str | None,
+                   title: str | None, **kwargs) -> None:
     target_unit = x_unit or spectrum.x_unit
     if target_unit != spectrum.x_unit and {target_unit, spectrum.x_unit} == {"wn", "wl"}:
         x_disp = 1e4 / spectrum.x
@@ -76,7 +87,7 @@ def plot_spectrum(
     if target_unit == "wn":
         # Descending wavenumber (wavelength ascending), converse axis on top.
         ax.set_xlim(x_disp.max(), x_disp.min())
-        _add_top_axis(ax, units="nm" if x_disp.max() > 10000 else "um")
+        add_top_axis(ax, units="nm" if x_disp.max() > 10000 else "um")
 
     if title is None:
         ts = spectrum.timestamp
@@ -86,4 +97,3 @@ def plot_spectrum(
         name = spectrum.filename.name if spectrum.filename is not None else "spectrum"
         title = f"{name}  —  {ts_str}{bb_str}"
     ax.set_title(title, fontsize=9)
-    return ax

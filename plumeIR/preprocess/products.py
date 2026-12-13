@@ -1,7 +1,7 @@
 """
 The whole-spectrum preprocessing of a series: measure, write, and optionally apply.
 
-Called by :func:`plumeIR.pipeline.prepare_run` after the references are
+Called by :func:`plumeIR.series.prepare.prepare_run` after the references are
 built, with the raw and the preprocessed spectra.  Per product and ``*PREPROCESS`` mode:
 
 - ``background`` (layer): measured on each **raw** single beam from the
@@ -201,8 +201,8 @@ def _padded(rows: list, width: int, dtype=float) -> np.ndarray:
 
 
 def _ids(spectra) -> list[str]:
-    from plumeIR.retrieval.run import _spectrum_id
-    return [_spectrum_id(s) for s in spectra]
+    from plumeIR.retrieval.run import spectrum_id
+    return [spectrum_id(s) for s in spectra]
 
 
 def _layer_template(setup, cache_dir):

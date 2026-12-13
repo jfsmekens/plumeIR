@@ -23,7 +23,7 @@ from plumeIR.config.parser import read_config
 from plumeIR.exceptions import ConfigError
 from plumeIR.forward.layer import LayerForwardModel
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
-from plumeIR.plotting.state import SeriesState
+from plumeIR.series.results import SeriesResults
 from plumeIR.reference.gas_lut import GasLUT
 from plumeIR.reference.reference import Reference
 from plumeIR.retrieval.results import FitResult, ResultsTable
@@ -527,13 +527,13 @@ class TestDualRatioBackground:
                          plume_temp=450.0, plume_pres=1000.0)
 
     def test_dual_target_has_zero_background(self):
-        state = SeriesState.from_table(_table(True), PlotConfig(ratios=(("CO2", "SO2"),)),
+        state = SeriesResults.from_table(_table(True), PlotConfig(ratios=(("CO2", "SO2"),)),
                                     geometry=self.GEOM)
         assert state.dual == {"CO2"}
         assert state.background_column("CO2") == 0.0
 
     def test_single_role_target_keeps_ambient_background(self):
-        state = SeriesState.from_table(_table(False), PlotConfig(ratios=(("CO2", "SO2"),)),
+        state = SeriesResults.from_table(_table(False), PlotConfig(ratios=(("CO2", "SO2"),)),
                                     geometry=self.GEOM)
         assert state.dual == set()
         assert state.background_column("CO2") > 1e21

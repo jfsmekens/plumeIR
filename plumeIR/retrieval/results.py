@@ -54,7 +54,7 @@ def r_squared(measured: np.ndarray, model: np.ndarray) -> float:
     Coefficient of determination of a fit, ``1 − SS_res/SS_tot``.
 
     Shared by :attr:`FitResult.r2` and the fits a finished run stores
-    (``plumeIR.output.StoredFit``), so both give the same number.
+    (``plumeIR.series.fits.StoredFit``), so both give the same number.
 
     Parameters
     ----------

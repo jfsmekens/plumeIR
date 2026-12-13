@@ -14,13 +14,16 @@ config ─▶ spectra ─▶ preprocess ─▶ reference ─▶ forward model �
 ```
 
 Every run is this sequence, and each step is one subpackage.
-`plumeIR/pipeline.py` holds the first seven steps in three short functions:
-`prepare_run` (steps 1-4, and the whole-spectrum preprocessing), `stream_run`
-(steps 5-6, yielding each spectrum's fits as they finish) and `collect_run`
-(step 7); `run_from_config` chains them. Read it first. The command line
-(`plumeIR/__main__.py`) is the same three calls, then the results folder
-(`plumeIR/output.py`) and, on request, the composition analysis
-(`plumeIR/analysis/`) and the inspector.
+`plumeIR/series/prepare.py` holds the first seven steps in three short
+functions: `prepare_run` (steps 1-4, and the whole-spectrum preprocessing),
+`stream_run` (steps 5-6, yielding each spectrum's fits as they finish) and
+`collect_run` (step 7). `plumeIR/series/run.py` is the whole run as one
+library call (`run`, or `start_run` to read the fits as they come): the three
+calls, then the results folder (`series/folder.py`, `series/summary.py`,
+`series/fits.py`) and, on request, the composition analysis
+(`plumeIR/analysis/`). Read those two first. The command line
+(`plumeIR/cli/main.py`) calls `start_run` and adds the figures and the
+inspector.
 
 | Step | Subpackage | Entry point | Produces |
 |---|---|---|---|
@@ -31,8 +34,8 @@ Every run is this sequence, and each step is one subpackage.
 | 5. Model a spectrum | `forward/` | `build_forward_model(reference, params, ...)` | a `ForwardModel`: parameter vector → model spectrum |
 | 6. Fit | `retrieval/` | `iter_retrieval(spectra, references, ...)` | a stream of `SpectrumFits`: one `FitResult` per window, per spectrum |
 | 7. Collect | `retrieval/run.py` | `collect_results(stream, ...)` | the series' `ResultsTable`: columns in molec/cm², ppm·m, g/m² |
-| 8. Write | `output.py` | `write_results`, `write_fits`, `write_summary` | the results folder |
-| 9. Analyse | `analysis/` | `run_analysis(results_dirs, out_dir)` | gas ratios and composition of a finished series |
+| 8. Write | `series/` | `write_results`, `write_fits`, `write_summary` | the results folder |
+| 9. Analyse | `analysis/` | `analyse_folder(results_dirs, out_dir)` | gas ratios and composition of a finished series |
 
 Steps 1-4 happen once per run; steps 5-6 once per spectrum and window. Step 4
 and the whole-spectrum preprocessing at the end of `prepare_run`
@@ -50,35 +53,38 @@ Indentation is "calls"; `module::function` names the code.
 ### 2.1 `plumeIR CONFIG [--plot] [--save-plots] [--analyse] [--inspect]`
 
 ```
-__main__::main                       arguments; console log handler
-└─ __main__::run
-   ├─ config/parser::read_config      the file → raw dict
-   ├─ config/paths::resolve_config_paths
-   ├─ config/builder::build_from_raw  (§2.2)        errors here leave no results folder
-   ├─ rfm_setup::require_rfm          stops with the steps to get RFM
-   ├─ output::make_results_dir            <output-dir>/<config>_<time>/, run.log handler
-   ├─ output::write_resolved_config   config.ini (values only, paths resolved)
-   ├─ pipeline::prepare_run           (§2.3)  → RunSetup
-   ├─ plotting/state::SeriesState.for_run
-   │  __main__::_Plots                plotting/canvas::AnalysisCanvas, with --plot / --save-plots
-   ├─ pipeline::stream_run            (§2.4)  for each SpectrumFits:
-   │     SeriesState.add(item); _Plots.update()   redraw at most every --redraw-interval
-   ├─ pipeline::collect_run           retrieval/run::collect_results → ResultsTable.from_fits
-   ├─ path_tracer::tracer_report      the *PATH window's implied path (layer)
-   ├─ output::write_results           results_long.csv, results_wide.csv
-   ├─ output::write_preprocess        preprocess.csv, preprocess.npz (preprocess/archive)
-   ├─ output::write_fits              fits.npz: every fit's spectra and covariance
-   ├─ output::run_summary, write_summary          summary.txt (provenance::package_versions)
-   ├─ _Plots.finish                   plotting/canvas::save_final_figures, with --save-plots
-   ├─ __main__::analyse               with --analyse (§2.6)
-   └─ __main__::inspect               with --inspect, or when a --plot window is still open (§2.5)
+cli/main::main                       arguments; console log handler
+└─ cli/main::run
+   ├─ series/prepare::build_config  config/parser::read_config, config/paths::resolve_config_paths,
+   │                                  config/builder::build_from_raw (§2.2); errors here leave no results folder
+   ├─ series/run::start_run           → RunSession
+   │  ├─ series/run::_check_can_run   parallel options; rfm_setup::require_rfm; solar: the solar lines
+   │  ├─ series/folder::make_results_dir   <output-dir>/<config>_<time>/; run.log handler
+   │  ├─ series/folder::write_resolved_config   config.ini (values only, paths resolved)
+   │  ├─ series/prepare::prepare_run  (§2.3)  → RunSetup
+   │  └─ series/results::SeriesResults.for_setup
+   │  cli/main::_Plots                layouts/view_state::ViewState.for_run; layouts/canvas::AnalysisCanvas, with --plot / --save-plots
+   ├─ for item in RunSession          series/prepare::stream_run (§2.4); SeriesResults.add(item);
+   │                                  _Plots.update(), at most every --redraw-interval
+   ├─ RunSession.finish
+   │  ├─ series/prepare::collect_run  retrieval/run::collect_results → ResultsTable.from_fits
+   │  ├─ path_tracer::tracer_report   the *PATH window's implied path (layer)
+   │  ├─ series/folder::write_results     results_long.csv, results_wide.csv
+   │  ├─ series/folder::write_preprocess  preprocess.csv, preprocess.npz (preprocess/archive)
+   │  ├─ series/fits::write_fits      fits.npz: every fit's spectra and covariance
+   │  └─ series/summary::run_summary, series/folder::write_summary   summary.txt; ratios from
+   │                                  SeriesResults.final_ratios (provenance::package_versions)
+   ├─ _Plots.finish                   layouts/canvas::final_figures, plotting/figure_sets::save_figures, with --save-plots
+   ├─ cli/main::analyse               with --analyse (§2.6)
+   ├─ cli/main::inspect               with --inspect, or when a --plot window is still open (§2.5)
+   └─ RunSession.close                detaches the run.log handler
 ```
 
 A run stopped with Ctrl-C keeps what finished: the stream is closed, the
 tables and `fits.npz` are written, the analysis is skipped, exit status 130.
 
 `--preprocess-only` stops after `prepare_run`: it writes `preprocess.csv`,
-`preprocess.npz` and a summary (`output::preprocess_summary`), and with
+`preprocess.npz` and a summary (`series/summary::preprocess_summary`), and with
 `--save-plots` the preprocessing figures (`plotting/preprocess.py`); nothing
 is fitted.
 
@@ -96,10 +102,10 @@ for each active *FITn / *PATH:
                                        (defaults from standards, *DEFAULTS, ILS and temperatures)
 ```
 
-### 2.3 Before the fits: `pipeline::prepare_run`
+### 2.3 Before the fits: `series/prepare::prepare_run`
 
 ```
-pipeline::warn_experimental
+series/prepare::warn_experimental
 spectra/discovery::load_spectra      discover_spectra → spectra/spectrum::read_spectrum
                                      (read_midac via spectra/spc, read_bruker); sorted by time
                                      none found → explain_no_spectra names the key
@@ -134,10 +140,10 @@ preprocess/products::preprocess_products       the whole-spectrum preprocessing 
 ### 2.4 One spectrum's fits: `retrieval/run::iter_retrieval`
 
 Serial, or a spawn process pool across spectra (`--parallel`); either way
-each spectrum goes through `_fit_spectrum`, windows in config order:
+each spectrum goes through `fit_windows`, windows in config order:
 
 ```
-retrieval/run::_fit_spectrum
+retrieval/run::fit_windows
 for each window:
    _staged_temps                      plume_temp / atm_temp from an earlier window (plume_temp_from, atm_temp_from)
    Spectrum.trim(wn_start, wn_stop)
@@ -157,13 +163,14 @@ for each window:
 ### 2.5 `plumeIR RESULTS_FOLDER --inspect`
 
 ```
-__main__::inspect
-└─ plotting/inspector::Inspector.from_results_dir
-   └─ plotting/state::SeriesState.from_results_dir
-      └─ output::load_results              config.ini (rebuilt), results_long.csv, fits.npz (output::read_fits)
+cli/main::inspect
+└─ layouts/inspector::Inspector.from_results_dir
+   └─ series/results::load_results   (ViewState.for_finished: the first spectrum selected)
+      └─ series/folder::read_results_folder   config.ini (rebuilt, input files not checked), results_long.csv,
+                                              fits.npz (series/fits::read_fits)
    InspectOptions.apply                    --ratios, --series, --regression, --where, --from, --to, --color-by
-                                           → SeriesState.set_ratios / set_series / set_filter
-   AnalysisCanvas in its whole-series form; ←/→, PgUp/PgDn, Home/End, clicks → SeriesState.select → redraw
+                                           → SeriesResults.track_ratios; ViewState.with_series / with_filter / with_color
+   AnalysisCanvas in its whole-series form; ←/→, PgUp/PgDn, Home/End, clicks → ViewState.select (a new view) → redraw
 ```
 
 Nothing is refitted and no reference is built. A folder without `fits.npz`
@@ -172,48 +179,75 @@ Nothing is refitted and no reference is built. A folder without `fits.npz`
 ### 2.6 `plumeIR RESULTS_FOLDER --analyse`, `plumeIR analyse RESULTS_FOLDER [...]`
 
 ```
-__main__::analyse  (or analysis/cli::main for "plumeIR analyse", with options)
-└─ analysis/cli::run_analysis(results_dirs, out_dir)
-   ├─ analysis/report::analyse_series
-   │  ├─ output::load_results(require_fits=False)        fits.npz optional: without it, errors independent
+cli/main::analyse  (or cli/analyse::main for "plumeIR analyse", with options)
+└─ cli/analyse::run_analysis(results_dirs, out_dir)
+   ├─ analysis/report::analyse_folder                  the tables and the summary
+   │  analysis/report::analyse_series
+   │  ├─ series/folder::read_results_folder(require_fits=False)   fits.npz optional: without it, errors independent
    │  ├─ analysis/data::composition_table             columns, backgrounds by gas class, error correlation
    │  ├─ analysis/xgas::xgas_table, apply_xgas         solar: Xgas, out of plume, background, ΔX (results_wide.csv)
    │  └─ analysis/report::analyse_table
    │     ├─ analysis/components::composition, moving_composition, rank_table   (analysis/mlpca::fit_components)
    │     └─ analysis/ratios::series_ratios, pooled_ratio, moving_ratio, window_spread   (regression::york_fit_grouped)
    ├─ analysis/report::write_analysis               ratios.csv, moving_composition.csv, rank.csv, analysis.txt, xgas.csv
-   ├─ plotting/analysis_report::save_composition_figures   (plotting/analysis_view, components, analysis, xgas)
-   └─ --view: plotting/analysis_view::AnalysisView        the overview in a window, over an AnalysisState
+   ├─ plotting/figure_sets::analysis_figures, layouts/overview::overview_figures
+   └─ --view: layouts/overview::AnalysisView        the overview in a window: AnalysisWindows and an OverviewState
 ```
 
 At the end of a run, `--analyse` writes into `RESULTS_FOLDER/analysis/` with the
 default settings; `plumeIR analyse` takes the options and several folders.
+From Python, `run(config, analyse=True)` writes the tables and the summary
+(no figures) and keeps the analysis as `results.analysis`.
 
 ### 2.7 The smaller commands
 
-`__main__::main` hands these to their own modules:
+`cli/main::main` hands these to their own modules:
 
 | Command | Module |
 |---|---|
-| `plumeIR plot RESULTS_FOLDER ...` | `plot_cli.py`: `output::load_results`, `quantities::QuantityTable`, `selection::select_spectra`, `plotting/quantity_plots.py` |
-| `plumeIR sun CONFIG` | `sun_cli.py`: `pipeline::prepare_spectra` and the sun per spectrum, no references, no fits |
-| `plumeIR sounding ...` | `atmosphere/cli.py` |
+| `plumeIR plot RESULTS_FOLDER ...` | `cli/plot.py`: `series/folder::read_results_folder`, `quantities::QuantityTable`, `selection::select_spectra`, `plotting/scatter.py`, `plotting/series.py` |
+| `plumeIR sun CONFIG` | `cli/sun.py` → `series/sun_check::check_solar_config`: `series/prepare::prepare_spectra` and the sun per spectrum, no references, no fits |
+| `plumeIR sounding ...` | `cli/sounding.py` → `atmosphere::find_sounding`, `merge_sounding` |
 
 ### 2.8 From Python
 
+The public names are loaded on first use from `plumeIR` (`import plumeIR`
+stays light and imports no matplotlib); `docs/USAGE.md` ("From Python") is
+the user's version of this section.
+
 ```python
-from plumeIR.pipeline import prepare_run, stream_run, collect_run, run_from_config
+import plumeIR
 
-table = run_from_config("my.ini")                 # the whole run, no results folder
+res = plumeIR.run("my.ini")                       # the whole run; writes the results folder
+res = plumeIR.run("my.ini", save=False)           # the same, in memory only
+res.column("SO2"); res.final_ratios(); res.table  # SeriesResults
 
-setup = prepare_run("my.ini")                     # or step by step, as the CLI does
-items = list(stream_run(setup, parallel=True))
-table = collect_run(setup, items)
+session = plumeIR.start_run("my.ini")             # the fits as they come, as the CLI reads them
+for item in session:                              # one SpectrumFits per spectrum
+    ...                                           # session.stop() ends it early
+res = session.finish()
+session.close()
+
+res = plumeIR.load_results("plumeIR_results/my_20261210-120000")   # reopened; no input files needed
+
+cfg = plumeIR.build_config({"DATA": {...}, "GEOMETRY": {...}, "FIT0": {...}})
+setup = plumeIR.prepare_run(cfg)                  # references and parameters
+fits = plumeIR.fit_spectrum(spectrum, setup)      # {window: FitResult}
 ```
 
-`prepare_run` also takes the dict from `build_from_config` / `build_from_raw`,
-so a client can build a config in memory. The results folder is written only by
-the functions of `output.py`, which any client may call.
+They live in `series/run.py` (`run`, `start_run`), `series/results.py`
+(`load_results`, `SeriesResults`) and `series/prepare.py` (`build_config`,
+`prepare_run`, `fit_spectrum`, and the steps below the run: `stream_run`,
+`collect_run`).
+
+The plots are `plumeIR.plotting.plot_*` (`plot_fit`, `plot_ratio`,
+`plot_series`, `plot_spectrum`, the analysis, Xgas and preprocessing plots):
+each takes library data and `ax=None`, creates a `matplotlib.figure.Figure`
+without pyplot when given no axes, and returns `(fig, ax)`. The figure sets
+(`run_figures`, `analysis_figures`, `preprocess_figures`, `xgas_figures`,
+`ratio_figures`) return `{file name: Figure}`; `save_figures` writes one. The
+layouts (`layouts/`) are the command line's windows and are not needed from a
+script.
 
 ---
 
@@ -245,7 +279,7 @@ Everything else is shared by all three.
 | `Species` | `species.py` | the registry | one gas or aerosol: formula, molar mass, phase; for an aerosol its type, refractive index source, components |
 | `Spectrum` | `spectra/spectrum.py` | `spectra/` readers | one measurement: wavenumber, values, time, file, type, instrument line-shape fields |
 | `Reference` (holding `GasLUT`, `AerosolLUT`, `AtmLayerLUT`) | `reference/` | `build_reference_for` | pre-computed optical depths and radiances for one window. Immutable, cached |
-| `RunSetup` | `pipeline.py` | `prepare_run` | everything before the first fit: config objects, references, preprocessed spectra, the preprocessing report |
+| `RunSetup` | `series/prepare.py` | `prepare_run` | everything before the first fit: config objects, references, preprocessed spectra, the preprocessing report |
 | `PreprocessReport` | `preprocess/products.py` | `preprocess_products` | the whole-spectrum preprocessing: modes, per-spectrum table, notes |
 | `ForwardModel` (`LayerForwardModel`, `EmissionForwardModel`, `SolarForwardModel`) | `forward/` | `build_forward_model` | a callable: parameter vector → model spectrum. Knows nothing about fitting |
 | `ILSKernel` | `forward/ils.py` | `make_ils` | the instrument line shape |
@@ -253,8 +287,10 @@ Everything else is shared by all three.
 | `SpectrumFits` | `retrieval/run.py` | `iter_retrieval` | one item of a run's stream: a spectrum, its index and its fits, one per window |
 | `ResultsTable` | `retrieval/results.py` | `ResultsTable.from_fits` | all fits of a run as one pandas table, with unit conversions |
 | `PathReport` | `path_tracer.py` | `tracer_report` | the path check: implied path per window, ambient VMRs at both paths |
-| `SeriesState` | `plotting/state.py` | `SeriesState.for_run` + `add`, `from_table`, `from_results_dir` | what a display shows: latest fit per window, target columns, ratio regressions, the selected spectrum. No matplotlib |
-| `StoredResults`, `FitArchive`, `StoredFit` | `output.py` | `load_results`, `read_fits` | a results folder reopened: config, table, every stored fit |
+| `SeriesResults` | `series/results.py` | `run`, `RunSession.finish`, `load_results`; `for_setup` + `add` | a series' target columns, errors, error correlations, backgrounds, ratio lines and fits, live or reopened. No matplotlib |
+| `RunSession` | `series/run.py` | `start_run` | a run in progress: iterate for the fits, `stop`, `finish`, `close` |
+| `ViewState` | `layouts/view_state.py` | `ViewState.for_run(results, plot)`, `for_finished(results, plot)`; changed by `select`, `with_color`, `with_filter`, `with_series`, `dataclasses.replace` | frozen: what a layout shows of a `SeriesResults` (scroll, regression, colour, series, filter, the selected spectrum and the one whose fits are shown); a layout keeps a `(results, view)` pair and replaces the view on every change |
+| `StoredResults`, `FitArchive`, `StoredFit` | `series/folder.py`, `series/fits.py` | `read_results_folder`, `read_fits` | a results folder reopened: config, table, every stored fit |
 | `CompositionTable` | `analysis/data.py` | `composition_table` | a series' columns, errors, backgrounds and error correlations, for the analysis |
 | `SeriesAnalysis`, `AnalysisSettings` | `analysis/report.py` | `analyse_series` | one series' ratios, composition, moving composition and rank |
 | `XgasTable`, `XgasTrace`, `XgasSettings` | `analysis/xgas.py` | `xgas_table` | a solar series' Xgas per gas and window, out-of-plume selection, background in time, ΔX |
@@ -276,26 +312,46 @@ here.
 | Module | Holds |
 |---|---|
 | `__init__.py` | the version, a `NullHandler` on the `plumeIR` logger |
-| `__main__.py` | the command line: arguments, log handlers, the run loop (§2.1), `inspect`, `analyse` |
-| `pipeline.py` | the run interface (`prepare_run`, `stream_run`, `collect_run`, `run_from_config`), warnings for experimental options |
-| `output.py` | the results folder: resolved config, CSVs, `fits.npz`, preprocessing files, summary; `load_results` to reopen one |
+| `__main__.py` | `python -m plumeIR`: calls `cli/main.py` |
 | `path_tracer.py` | the path check from the `*PATH` window's ambient tracer (layer): `tracer_report` |
 | `species.py` | the species registry: phase, formula, molar mass, elements; aerosol type, refractive-index source, components, density rule |
-| `constants.py` | views of the registry (`RFM_GASES`, `POSSIBLE_AEROSOLS`, `WEIGHTS`), display names and colours, spectral window presets |
+| `constants.py` | views of the registry (`RFM_GASES`, `POSSIBLE_AEROSOLS`, `WEIGHTS`), display names, colours and colour-map names (no plotting import), spectral window presets |
 | `standards.py` | default values: species concentrations and sizes, ILS and temperature bounds, LUT node grids. Read-only |
 | `labels.py` | display names and units of species, parameters and per-spectrum series |
 | `quantities.py` | `QuantityTable`: any per-spectrum quantity by name (`SO2`, `FIT3_atm_temp`, `tracer`), for colours, axes and conditions |
 | `selection.py` | `select_spectra`: the spectra that meet conditions (`FIT0_R2>0.9`) and a time range |
-| `plot_cli.py` | `plumeIR plot`: plots of a finished series |
+| `segments.py` | pauses in the acquisition (a step over 5× the rolling median of the steps before it, judged on every acquired spectrum) and the segments they bound; `line_breaks`, where a line joining drawn spectra stops |
 | `units.py` | unit conversions (column ↔ concentration, ppm·m, g/m²) |
 | `physics.py` | Planck radiance and brightness temperature |
 | `ephemeris.py` | solar position (true topocentric elevation, azimuth, semidiameter) from UTC time and site, for the solar geometry; standard refraction for reporting; the visible-fraction ranges (`VISIBLE_RANGES`, `visible_range`) |
-| `regression.py` | straight line with errors in both coordinates, York et al. (2004): `york_fit`, `york_fit_grouped` |
+| `regression.py` | straight line with errors in both coordinates, York et al. (2004): `york_fit`, `york_fit_grouped`; the gas-ratio lines `fit_ratio` (ODR, the default, solved by `york_fit`; Siegel; Theil-Sen), `RatioFit`, `REGRESSION_NAMES` |
 | `exceptions.py` | `PlumeIRError` and its subclasses: `ConfigError`, `ReferenceComputationError`, `SpectrumIOError`, `FitError`, `ResultsFolderError` |
-| `sun_cli.py` | `plumeIR sun`: check a solar config (times, sun elevation, sun fraction) before fitting |
 | `rfm_setup.py` | the RFM start-up check (`require_rfm`) |
 | `provenance.py` | installed versions and git commits of plumeIR, rfmwrapper and mieEODG, for `summary.txt` |
-| `_style.py` | plot style and axis helpers (a dependency leaf: imports only numpy and matplotlib) |
+
+**`series/`** — running a series and its results; no matplotlib
+
+| Module | Holds |
+|---|---|
+| `series/prepare.py` | `build_config` (a config file or dict, validated: `RunConfig`); the run's steps (`prepare_run`, `stream_run`, `collect_run`), `fit_spectrum` for one spectrum, warnings for experimental options |
+| `series/folder.py` | the results folder: resolved config, CSVs, preprocessing files; `read_results_folder` and `read_quantities` to reopen one |
+| `series/summary.py` | `summary.txt`: `run_summary`, `preprocess_summary` |
+| `series/fits.py` | `fits.npz`: `write_fits`, `FitArchive`, `StoredFit` |
+| `series/names.py` | the file and folder names of a results folder |
+| `series/run.py` | the run as a library call: `run`, `start_run`, `RunSession` (iterate, `stop`, `finish`, `close`); the run's log handler; the analysis after a run (`analyse=True`) |
+| `series/results.py` | `SeriesResults`: a series' target columns, errors, error correlations, backgrounds, ratio lines (`final_ratios`) and fits, live or reopened; `load_results` |
+| `series/sun_check.py` | `check_solar_config`: a solar config against its spectra (times, sun elevation, sun fraction, the solar lines) before fitting |
+
+**`cli/`** — the command line: arguments in, library calls out
+
+| Module | Holds |
+|---|---|
+| `cli/__init__.py` | the package |
+| `cli/main.py` | `plumeIR CONFIG` and `plumeIR RESULTS_FOLDER`: arguments, the console log, the live figures (§2.1), `inspect`, `analyse`; hands the other commands to their modules |
+| `cli/analyse.py` | `plumeIR analyse`: options, `run_analysis` (`analysis/report::analyse_folder` and the figures) |
+| `cli/plot.py` | `plumeIR plot`: plots of a finished series |
+| `cli/sun.py` | `plumeIR sun`: prints `series/sun_check::check_solar_config` |
+| `cli/sounding.py` | `plumeIR sounding`: fetch (and merge) the sounding a run would use |
 
 **`config/`** — the config file, from text to objects
 
@@ -364,7 +420,6 @@ here.
 | `atmosphere/profile.py` | hydrostatic heights (virtual temperature, normal gravity); `merge_sounding`, `adjust_to_surface`, `extend_to`; `write_profile` (content-hashed `.atm`) |
 | `atmosphere/column.py` | `dry_air_column`: the dry-air column above the observer for Xgas (`obs_pres` or the profile, mass-weighted gravity) |
 | `atmosphere/fetch.py` | `find_sounding`: the archive's list of launches, nearest station and time, retries, download cache |
-| `atmosphere/cli.py` | `plumeIR sounding`: fetch (and merge) the sounding a run would use |
 
 **`forward/`** — parameters to model spectrum
 
@@ -381,7 +436,7 @@ here.
 
 | Module | Holds |
 |---|---|
-| `retrieval/run.py` | `iter_retrieval` (serial or parallel, stoppable), `_fit_spectrum`, `_staged_temps`, `collect_results`, `run_retrieval` |
+| `retrieval/run.py` | `iter_retrieval` (serial or parallel, stoppable), `fit_windows` (one spectrum's windows), `_staged_temps`, `collect_results`, `run_retrieval` |
 | `retrieval/nlls.py` | `NonLinearLeastSquares` (`scipy.optimize.least_squares`), the default backend |
 | `retrieval/oe.py` | `OptimalEstimation` (pyOptimalEstimation) |
 | `retrieval/results.py` | `FitResult`, `ResultsTable`, `r_squared` |
@@ -390,36 +445,47 @@ here.
 
 | Module | Holds |
 |---|---|
-| `analysis/__init__.py`, `analysis/__main__.py` | the package; `python -m plumeIR.analysis` |
-| `analysis/cli.py` | `plumeIR analyse`: options, `run_analysis` |
-| `analysis/report.py` | `analyse_series`, `analyse_table`, `write_analysis`, `analysis_summary` |
+| `analysis/__init__.py` | the package |
+| `analysis/report.py` | `analyse_folder` (analyse and write), `analyse_series`, `analyse_table`, `write_analysis`, `analysis_summary`; the pooled ratio as an option |
 | `analysis/data.py` | `composition_table`: columns, backgrounds by gas class, error correlations |
 | `analysis/ratios.py` | `moving_ratio`, `series_ratios`, `pooled_ratio`, `window_spread`, jackknife errors |
-| `analysis/components.py` | the all-species composition: `composition`, `moving_composition`, `rank_table`, molar and mass fractions |
-| `analysis/mlpca.py` | the weighted low-rank fit (`fit_components`, `fit_offsets`), with correlated errors |
+| `analysis/change.py` | `ratio_change`: whether a ratio changes along a series (window test, trends with time and plume level, a verdict) |
+| `analysis/components.py` | the all-species composition: `composition`, `moving_composition`, `rank_table`, molar and mass fractions, their formal errors (`species_scatter`) |
+| `analysis/mlpca.py` | the weighted low-rank fit (`fit_components`, `fit_offsets`), with correlated errors; the rank-1 ratio covariance (`ratio_covariance`) |
+| `analysis/windows.py` | `AnalysisWindows`: an analysis read one moving window at a time (lines, points, fractions, title, summary), the numbers of the overview; `plus_minus` |
 | `analysis/xgas.py` | solar Xgas and ΔX: `xgas_table`, `apply_xgas` (mask, airmass term, `xgas` background in the composition table), `write_xgas`, `xgas_summary` |
 
 **`plotting/`** — figures, never computing results
 
 | Module | Holds |
 |---|---|
-| `plotting/state.py` | `SeriesState`: the numbers a display shows |
-| `plotting/ratio_fit.py` | `fit_ratio`, `RatioFit`: the live ratio regressions |
 | `plotting/time_axis.py` | time axes: clock or elapsed, broken at gaps |
-| `plotting/panels.py` | `FitPanel`, `TimeSeriesPanel`, `RatioPanel`: one `Axes` each |
-| `plotting/quantity_plots.py` | `scatter_figure`, `series_figure`: any quantities against each other or time; `PlotOptions` |
+| `plotting/fit.py` | `plot_fit(fit)`: one window's fit (spectrum, model, background, residual) from a `FitResult` or `StoredFit`; `FitPlot`, the same held for `update(fit)`; `window_titles`, `continuum_label` |
+| `plotting/ratio.py` | `plot_ratio(results, y, x)`: one ratio of a `SeriesResults` (points, errors, regression, intercept, ambient), choices as arguments (`keep`, `highlight`, `color_by`, `regression`); `RatioPlot`, the same held for `update(results, ...)`; `ratio_colors`, `ratio_scope`, `ratio_legend_handles` |
+| `plotting/quantity_plots.py` | `PlotOptions`, `fit_line`, `same_units`: what the plots of a finished series share |
+| `plotting/scatter.py` | `plot_scatter(x, y)`: any two quantities; the drawing every scatter shares (`draw_points`, `draw_faint`, `draw_fit_line`) |
+| `plotting/series.py` | `plot_series`: any quantities against time, one panel each (`draw_series_panel`), or on one axis scaled to their ranges (`ScaledSeriesPlot`, the canvas); `default_series`, `series_panels` |
 | `plotting/coloring.py` | `point_colors`, `add_colorbar`: points coloured by a `Quantity` (`color_by`) |
-| `plotting/canvas.py` | `AnalysisCanvas` (the live window and saved canvas), `save_final_figures` |
-| `plotting/inspector.py` | `Inspector`: the canvas stepped through a finished series |
 | `plotting/spectrum.py` | `plot_spectrum(spectrum, ax)` |
-| `plotting/preprocess.py` | the whole-spectrum preprocessing figures |
+| `plotting/style.py` | the plot style (`STYLE`, `style_context`, `apply_style`), colours (`discrete_colors`, `lighten`, `MARKERS`), `new_figure`, `save_figure`, `add_top_axis`, colour maps from their names (`resolve_cmap`, `gas_cmap`); the plotting package's leaf: imports only numpy, matplotlib and `constants` |
+| `plotting/preprocess.py` | the whole-spectrum preprocessing plots and `preprocess_figures` |
 | `plotting/analysis.py` | drawing of the moving-ratio and window figures of the analysis |
-| `plotting/analysis_figures.py` | `save_analysis_figures`: writes those figures, with their colours |
-| `plotting/xgas.py` | Xgas against time and ΔX against the plume gas (`save_xgas_figures`) |
+| `plotting/moving_ratios.py` | `ratio_figures`: the moving-ratio figures of a composition table, with their colours |
+| `plotting/xgas.py` | Xgas against time and ΔX against the plume gas (`xgas_figures`) |
 | `plotting/components.py` | composition donut, stacked fractions, rank |
-| `plotting/analysis_state.py` | `AnalysisState`: an analysis and the window selected in it, without matplotlib |
-| `plotting/analysis_view.py` | `AnalysisView`: the analysis on one page (`overview.png`, `--view`) |
-| `plotting/analysis_report.py` | `save_composition_figures`: the analysis figures of `plumeIR analyse` |
+| `plotting/analysis_report.py` | `analysis_figures`: the figures of `plumeIR analyse` besides the overview pages; `series_folder` |
+| `plotting/figure_sets.py` | the figure sets, `{file name: Figure}`, built only from plot functions: `run_figures`, `analysis_figures`, `ratio_figures`, `preprocess_figures`, `xgas_figures`; `save_figures` writes any of them |
+
+**`layouts/`** — figures assembled from several plots and kept current; nothing below imports them
+
+| Module | Holds |
+|---|---|
+| `layouts/__init__.py` | the layouts: figures assembled from several plots and kept current (step 5) |
+| `layouts/canvas.py` | `AnalysisCanvas` (the live window and saved canvas); its panels `TimeSeriesPanel` and `RatioPanel` (a `ScaledSeriesPlot` and a `RatioPlot` driven by a `SeriesResults` and a `ViewState`; a module of their own, panels, until step 4g); `canvas_figure` (`canvas.png`), `final_figures` (what `--save-plots` writes at the end: the canvas and `run_figures`) |
+| `layouts/inspector.py` | `Inspector`: the canvas stepped through a finished series |
+| `layouts/view_state.py` | `ViewState` (frozen): what a layout shows of a series' results: scroll, regression, colour, series, filter, the selected spectrum; replaced on every change |
+| `layouts/overview.py` | `AnalysisView`: the analysis on one page (`--view`); `overview_figures` (`overview.png`) |
+| `layouts/overview_state.py` | `OverviewState` (frozen): the window the overview shows, replaced on every change |
 
 **`gui/`** — a stub; the GUI is not written yet (section 8).
 
@@ -439,23 +505,23 @@ here.
 | Why were no spectra found? | `spectra/discovery.py` (`explain_no_spectra` names the rule that removed every file) |
 | How are emission spectra calibrated to radiance? | `preprocess/emission.py` |
 | How is instrument drift handled? | `preprocess/drift.py` |
-| The whole-spectrum preprocessing (`*PREPROCESS background / registration`)? | `preprocess/products.py`, called at the end of `pipeline.py::prepare_run` (§2.3); plots in `plotting/preprocess.py` |
+| The whole-spectrum preprocessing (`*PREPROCESS background / registration`)? | `preprocess/products.py`, called at the end of `series/prepare.py::prepare_run` (§2.3); plots in `plotting/preprocess.py` |
 | Which RFM runs are made, and how are they cached? | `reference/gas_lut.py`, `reference/emission_reference.py`, `reference/slant_table.py`, `preprocess/template.py`; the reference cache key is `reference/reference.py::_reference_cache_key` |
 | Aerosol optical properties? | `reference/aero_lut.py` (wraps `mieEODG`) |
 | The radiative transfer equation of a geometry? | `forward/<geometry>.py`, `model_highres` and `__call__` |
 | The instrument line shape? | `forward/ils.py`, applied in `forward/base.py::apply_ils` |
-| How the fit itself runs? | `retrieval/run.py::_fit_spectrum` (§2.4), `retrieval/nlls.py` (default), `retrieval/oe.py` |
+| How the fit itself runs? | `retrieval/run.py::fit_windows` (§2.4), `retrieval/nlls.py` (default), `retrieval/oe.py` |
 | A gas in both roles (`{GAS}_atm` + `{GAS}`)? | `config/objects.py` (`FitWindowConfig.atm_name`, `uses_2d`), `reference/reference.py`, `reference/solar_reference.py`, `forward/layer.py`, `forward/solar.py` |
 | A temperature passed between windows (`plume_temp_from`, `atm_temp_from`)? | checked in `config/validator.py::_check_temp_from`, held fixed by `config/builder.py`, set per spectrum in `retrieval/run.py::_staged_temps` |
-| The path-length check (`*PATH`)? | parsed as a window (`config/parser.py`, `config/keys.py::PATH_SECTION`), checked in `config/validator.py::_check_path_tracer`, reported by `path_tracer.py`, left out of the fit panels by `plotting/canvas.py` |
+| The path-length check (`*PATH`)? | parsed as a window (`config/parser.py`, `config/keys.py::PATH_SECTION`), checked in `config/validator.py::_check_path_tracer`, reported by `path_tracer.py`, left out of the fit panels by `layouts/canvas.py` |
 | Serial vs parallel fitting? How is a run stopped? | `retrieval/run.py` (`iter_retrieval`) |
-| What does a run write, and where? | `output.py` (§2.1); the command line in `__main__.py` |
-| Gas ratios shown during a run? | `*PLOT` (`PlotConfig`); `plotting/state.py` (`SeriesState.ratio_fit`); the `odr` line in `regression.py` |
+| What does a run write, and where? | `series/folder.py`, `series/summary.py`, `series/fits.py`, called by `series/run.py` (§2.1) |
+| Gas ratios shown during a run? | `*PLOT` (`PlotConfig`); `series/results.py` (`SeriesResults.ratio_fit`, `final_ratios`); the lines in `regression.py` (`fit_ratio`) |
 | Gas ratios and composition of a finished series? | `analysis/` (§2.6); the method in its module docstrings |
-| The live window, saved figures, the inspector? | `plotting/canvas.py` (layout), `plotting/panels.py` (the panels), `plotting/inspector.py`; flags in `__main__.py` |
-| Plots of a finished series? | `plot_cli.py` (the command), `plotting/quantity_plots.py` (the drawing) |
+| The live window, saved figures, the inspector? | `layouts/canvas.py` (layout, with its panels), `plotting/fit.py`, `plotting/ratio.py`, `plotting/series.py`, `layouts/inspector.py`; flags in `cli/main.py` |
+| Plots of a finished series? | `cli/plot.py` (the command), `plotting/scatter.py` and `plotting/series.py` (the drawing) |
 | How do I draw a spectrum? | `plotting/spectrum.py` (`plot_spectrum(spectrum, ax)`) |
-| Plot style, colours? | `_style.py` (`STYLE`, `style_context`, `discrete_colors`, `lighten`) |
+| Plot style, colours? | `plotting/style.py` (`STYLE`, `style_context`, `discrete_colors`, `lighten`, `gas_cmap`) |
 | Unit conversion of results? | `retrieval/results.py`, `units.py` |
 | Why a design is the way it is? | the module docstrings, and `CHANGELOG.md` for what changed from v2 and by how much |
 
@@ -463,19 +529,29 @@ here.
 
 ## 7. Dependency direction
 
+**The rule (2026-12-09): plumeIR is a Python package first, a command line
+second, a GUI third.** Everything a run, an inspection or an analysis does is
+a library function; the command line parses arguments and calls those
+functions; every reported number is computed without a plotting import; plot
+functions take library data and optional axes and return `(fig, ax)`. The
+target layers, each importing only from those before it: core → `series/`
+(runs, results folders, accumulated results) → `plotting/` → `layouts/`
+(canvas, inspector, analysis overview) → `cli/` → `gui/`.
+`test/test_layering.py` fails on any import against that order; since
+2026-12-11 there are none.
+
 What each part imports from the rest of plumeIR (measured from the code,
-2026-11-18). There are no cycles between modules; read the table from the
+2026-11-18; the command line, `series` and `analysis` rows 2026-12-10, `layouts` 2026-12-12). There are no cycles between modules; read the table from the
 bottom up for the order in which the parts build on each other.
 
 | Part | Imports |
 |---|---|
-| `__main__` (the client) | `pipeline`, `output`, `path_tracer`, `analysis`, `plotting`, `config`, `preprocess`, `provenance`, `rfm_setup`, `atmosphere` (`plumeIR sounding`), `sun_cli` (`plumeIR sun`), `plot_cli` (`plumeIR plot`) |
-| `analysis` | `output`, `retrieval`, `config`, `regression`, `standards`, `units`, `constants`, `species`, `provenance`; `plotting` only in `analysis/cli.py`, inside a function |
-| `plotting` | `analysis`, `output`, `retrieval`, `preprocess`, `spectra`, `config`, `regression`, `physics`, `standards`, `units`, `constants`, `_style` |
-| `output` | `path_tracer`, `preprocess`, `retrieval`, `config`, `provenance`, `constants` |
-| `pipeline` | `preprocess`, `reference`, `retrieval`, `spectra`, `config`, `atmosphere` |
+| `cli` (the client; `__main__` only calls it) | `layouts`, `series`, `analysis`, `plotting`, `quantities`, `selection`, `labels`, `config`, `preprocess`, `retrieval`, `regression`, `atmosphere` (`plumeIR sounding`) |
+| `layouts` (canvas, inspector, analysis overview) | `plotting`, `series`, `analysis`, `quantities`, `selection`, `labels`, `config`, `spectra`, `constants` |
+| `plotting` | `series`, `analysis`, `quantities`, `selection`, `labels`, `retrieval`, `preprocess`, `spectra`, `config`, `regression`, `physics`, `units`, `constants` |
+| `series` and `analysis` (one layer) | each other; `path_tracer`, `quantities`, `preprocess`, `reference`, `retrieval`, `spectra`, `config`, `atmosphere`, `ephemeris`, `regression`, `standards`, `units`, `constants`, `species`, `provenance`, `rfm_setup` |
 | `path_tracer` | `retrieval`, `units` |
-| `atmosphere` | `config` (keys and paths, in `cli.py` only); rfmwrapper to read the climatology |
+| `atmosphere` | rfmwrapper to read the climatology |
 | `preprocess` | per spectrum (`layer`, `emission`, `drift`): `spectra`, `config`; whole spectrum (`products`, `template`, `registration`): also `forward`, `reference`, `retrieval`, `physics` |
 | `retrieval` | `forward`, `parameters`, `spectra`, `config`, `units`, `constants`, `species` |
 | `forward` | `reference`, `parameters`, `config`, `physics` |
@@ -485,16 +561,16 @@ bottom up for the order in which the parts build on each other.
 | `rfm_setup` | `exceptions` |
 | `units` | `constants` |
 | `constants` | `species` |
-| leaves | `species`, `standards`, `physics`, `regression`, `exceptions`, `provenance`, `_style`, `parameters` |
+| leaves | `species`, `standards`, `physics`, `regression`, `exceptions`, `provenance`, `parameters` |
 
 (Every part may also import `exceptions`.)
 
 - The whole-spectrum preprocessing builds a model spectrum with the line
   shape and the references, so it sits above `forward`, `reference` and
   `retrieval`; the per-spectrum preprocessing sits just above `spectra`.
-- `analysis` computes from results folders (through `output`) without drawing;
-  `plotting` imports it for its figures and for
-  `analysis/data::ambient_column`, the series state's ratio backgrounds.
+- `analysis` computes from results folders (through `series`) without drawing;
+  `plotting` imports it for its figures; `series/results.py` imports
+  `analysis/data::ambient_column` for the ratio backgrounds.
 - `spectra` never imports `plotting`. Nothing in the library imports a
   client.
 
@@ -507,7 +583,7 @@ line is the client that exists; a GUI (`gui/`, not yet written) is meant to
 be a second client of the same small interface, so adding it adds files and
 does not change the library. The interface has three parts.
 
-**A run is a stream of results.** `pipeline.stream_run(setup)` (over
+**A run is a stream of results.** `series/prepare.stream_run(setup)` (over
 `retrieval/run.py::iter_retrieval`) is a generator yielding one `SpectrumFits`
 per spectrum as its fits finish — input order when serial, completion order
 when parallel (`SpectrumFits.index` restores input order). A client stops a
@@ -515,7 +591,7 @@ run by no longer reading and closing the stream (`close()`, or `break` and
 drop it): queued spectra are cancelled, fits already in a worker finish, and
 the pool is shut down before `close()` returns. `collect_run(setup, items)`
 turns the stream, or the items read before a stop, into a `ResultsTable`;
-`run_from_config` is prepare → stream → collect. The CLI reads the stream in
+`series/run.py::run` is prepare → stream → collect → results folder. The CLI reads the stream in
 its main loop; a GUI would read it in a worker thread that posts to the Tk
 thread.
 
@@ -524,44 +600,45 @@ command-line window or each in its own GUI window:
 
 | Layer | Knows about | Lives in | Used by |
 |---|---|---|---|
-| **series state** | numbers only: latest fit per window, column time series, ratio regressions (Siegel / Theil-Sen / ODR, scrolling window) | `plotting/state.py` | every panel, CLI and GUI alike |
-| **panels** | one `Axes` each: fit (spectrum, model, residual), time series, ratio. `update(state)` redraws its own artists | `plotting/panels.py` | any layout |
-| **layouts** | where panels go, and the toolkit | CLI: `plotting/canvas.py` (one window of all panels, `pyplot`) and `plotting/inspector.py` (the same canvas, stepped through a finished series). GUI (not yet written): one Tk window or tab per panel, in `gui/` | the client only |
+| **results and view** | the numbers (`SeriesResults`: latest fit per window, column time series, ratio regressions by ODR / Siegel / Theil-Sen over any window) and what is shown of them (`ViewState`, frozen: scroll, regression, colour, filter, selection) | `series/results.py`, `layouts/view_state.py` | every panel, CLI and GUI alike |
+| **panels** | one `Axes` each: time series, ratio. `update(results, view)` redraws its own artists; the fit, the ratio and the scaled series are `FitPlot.update(fit)`, `RatioPlot.update(results, ...)` and `ScaledSeriesPlot.update(results, ...)`, drawn from library data | `layouts/canvas.py` (the panels), `plotting/fit.py`, `plotting/ratio.py`, `plotting/series.py` | any layout |
+| **layouts** | where panels go, and the toolkit | CLI: `layouts/canvas.py` (one window of all panels, `pyplot`) and `layouts/inspector.py` (the same canvas, stepped through a finished series). GUI (not yet written): one Tk window or tab per panel, in `gui/` | the client only |
 
 A panel never creates a figure or window, never calls `pyplot`, and never
-draws itself to screen; the layout does. The regressions live in the state,
+draws itself to screen; the layout does. The regressions live in the results,
 not in the panels, so both clients show the same slope. The time series
 scales each column to its range, `(y − min) / (max − min)`; the `*PATH`
 window gets no fit panel.
 
-The CLI feeds `SeriesState.add(item)` in its stream loop, always
+The CLI feeds `SeriesResults.add(item)` in its stream loop, always
 (the final ratios go into `summary.txt` whether or not anything is drawn), and
 redraws the canvas at most once per `--redraw-interval` (default 1 s) and at
 the end: drawing costs far more than the state. A GUI would do
 the same with a Tk timer, which can also redraw between results.
-`AnalysisCanvas(state, interactive=...)` is a `pyplot` window only for
+`AnalysisCanvas(results, view, interactive=...)` is a `pyplot` window only for
 `--plot`; for `--save-plots` alone (headless) it is a bare
 `matplotlib.figure.Figure`, so no GUI backend is loaded. Panels have a live
 form (latest `scroll` regressed and highlighted) and a whole-series form
-(`live=False`), which `save_final_figures` uses, for a live run's state or a
-finished series' (`SeriesState.from_table(ResultsTable.from_csv(...))`, which has
-columns and ratios but no spectra, so no fit panels). The state reads columns
+(`live=False`), which `canvas_figure` uses, for a live run's results or a
+finished series' (`SeriesResults.from_table(ResultsTable.from_csv(...))`, which has
+columns and ratios but no spectra, so no fit panels). The results read columns
 through `ResultsTable.from_fits`, the same conversion as the CSV, so a run and
-its reloaded table give identical slopes. A GUI would build one `SeriesState`
-per series, feed it from its worker thread's items, and give each panel its own
+its reloaded table give identical slopes. A GUI would build one `SeriesResults`
+and one `ViewState` per series, feed the results from its worker thread's items,
+replace the view as its controls change, and give each panel its own
 `Figure` in a Tk window.
 
-Every run also writes `fits.npz` (`output.write_fits`: per window, each
+Every run also writes `fits.npz` (`series/fits::write_fits`: per window, each
 spectrum's measured, model and reference-continuum spectra on its measurement
-grid and the fit's covariance, float64, in input order). `output.load_results(results_dir)`
+grid and the fit's covariance, float64, in input order). `load_results(results_dir)`
 reopens a folder — its `config.ini` rebuilt into config objects, its
 `results_long.csv`, its fits — without refitting or building a reference, and
-`SeriesState.from_results_dir` turns that into a state that holds every fit:
-`select(k)` makes the k-th spectrum's fits the ones the fit panels show and
-the highlighted ratio point, and the time series marks it with a red dashed
-line. The inspector (`plotting/inspector.py`) is the canvas in its whole-series
-form plus key and click bindings that call `select` and redraw; a GUI would
-bind its own controls to the same `select`. The inspector needs `fits.npz`
+its results hold every fit: `ViewState.select(results, k)` returns a view
+whose fit panels show the k-th spectrum's fits and whose ratio point is
+highlighted, and the time series marks it with a red dashed line. The
+inspector (`layouts/inspector.py`) is the canvas in its whole-series form plus
+key and click bindings that replace the view and redraw; a GUI would bind its
+own controls to the same `select`. The inspector needs `fits.npz`
 (a folder written before 2026-11-12 fails with a `ResultsFolderError` saying
 so); the composition analysis does not (`load_results(require_fits=False)`).
 

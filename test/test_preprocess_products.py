@@ -27,7 +27,8 @@ from plumeIR.preprocess.products import preprocess_products
 from plumeIR.preprocess.template import Template, TemplateSpec
 from plumeIR.config.objects import LayerGeometry, PreprocessConfig, SolarGeometry
 from plumeIR.exceptions import PlumeIRError
-from plumeIR.output import PREP_NAME, write_preprocess
+from plumeIR.series.names import PREP_NAME
+from plumeIR.series.folder import write_preprocess
 from plumeIR.spectra.spectrum import Spectrum, SpectrumType
 
 WN_MODEL = np.arange(1000.0, 4000.0, 0.04)
@@ -264,15 +265,27 @@ class TestArchive:
 
     def test_figures(self, archive, tmp_path):
         import pandas as pd
-        from plumeIR.plotting.preprocess import save_preprocess_figures
+        from plumeIR.plotting.figure_sets import preprocess_figures, save_figures
         _, char, arc = archive
         targets = pd.DataFrame({"SO2": np.linspace(1e18, 5e18, 5)}, index=arc.spectrum_ids)
-        written = save_preprocess_figures(arc, tmp_path / "plots", targets, "SO2")
+        written = save_figures(preprocess_figures(arc, targets, "SO2"), tmp_path / "plots")
         names = {p.name for p in written}
         assert {"preprocess_spectra.png", "preprocess_registration.png",
                 "preprocess_background.png", "preprocess_relative.png",
                 "preprocess_series.png", "preprocess_scatter.png"} == names
         assert all(p.stat().st_size > 0 for p in written)
+
+    def test_plots_make_their_own_figure(self, archive):
+        from matplotlib.figure import Figure
+        from plumeIR.plotting.preprocess import (
+            plot_background, plot_preprocess_series, plot_preprocess_spectrum,
+            plot_registration, plot_relative,
+        )
+        _, _, arc = archive
+        for fig, ax in (plot_preprocess_spectrum(arc, 0), plot_registration(arc, 0),
+                        plot_background(arc, 0, (2302.0, 2358.0)), plot_relative(arc, [0, 1]),
+                        plot_preprocess_series(arc, "bkg_a")):
+            assert isinstance(fig, Figure) and ax.figure is fig and ax.has_data()
 
     def test_missing_or_unknown(self, tmp_path):
         from plumeIR.exceptions import ResultsFolderError

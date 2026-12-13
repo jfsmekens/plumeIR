@@ -4,15 +4,15 @@ The composition analysis on the command line:
     plumeIR analyse RESULTS_FOLDER [RESULTS_FOLDER ...] [--output-dir DIR] [--width W]
                     [--spectra] [--reference GAS] [--gases GAS ...]
                     [--exclude SPECIES ...] [--min-r2 R2]
-                    [--no-jackknife] [--independent-errors] [--no-plots] [--view]
-    python -m plumeIR.analysis ...
+                    [--pooled] [--independent-errors] [--no-plots]
+                    [--view]
 
 Reads results folders (nothing is refitted) and writes, by default to
 ``RESULTS_FOLDER/analysis/`` for one folder, or to ``--output-dir`` (required for
 several): ``ratios.csv``, ``moving_composition.csv``, ``rank.csv``,
 ``analysis.txt`` (:mod:`plumeIR.analysis.report`) and the figures
 (:mod:`plumeIR.plotting.analysis_report`).  ``--view`` opens the overview page
-as a window that steps through the series (:mod:`plumeIR.plotting.analysis_view`).  Several folders are analysed each
+as a window that steps through the series (:mod:`plumeIR.layouts.overview`).  Several folders are analysed each
 on its own and compared (``composition_series.png``, ``analysis_series.png``).
 
 A series can also be analysed as its run finishes: ``plumeIR CONFIG --analyse``
@@ -31,13 +31,11 @@ import sys
 from pathlib import Path
 
 from plumeIR import __version__
-from plumeIR.analysis.report import AnalysisSettings, analyse_series, write_analysis
+from plumeIR.analysis.report import AnalysisSettings, analyse_folder
 from plumeIR.exceptions import PlumeIRError
+from plumeIR.series.names import ANALYSIS_DIR
 
 logger = logging.getLogger("plumeIR.cli.analyse")
-
-#: The analysis folder inside a results folder (one folder, no --output-dir).
-ANALYSIS_DIR = "analysis"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,8 +51,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="where to write; default RESULTS_FOLDER/analysis for one folder, "
                         "required for several")
     p.add_argument("--width", type=float, default=AnalysisSettings.width, metavar="W",
-                   help="window width, minutes (default %(default)g): the pooled "
-                        "ratio, the moving windows and the background offsets")
+                   help="window width, minutes (default %(default)g): the windows of the "
+                        "change test and the moving windows and, with --pooled, the "
+                        "offsets of the pooled ratio")
     p.add_argument("--spectra", action="store_true",
                    help="--width counts spectra, not minutes")
     p.add_argument("--reference", metavar="GAS",
@@ -67,8 +66,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "rises); never inferred from the data")
     p.add_argument("--min-r2", type=float, metavar="R2",
                    help="leave out spectra whose target window fitted below this R²")
-    p.add_argument("--no-jackknife", action="store_true",
-                   help="skip the jackknife errors of the all-gas fits (faster)")
+    p.add_argument("--pooled", action="store_true",
+                   help="also the pooled ratio and all-gas fit (an offset per "
+                        "window) and block-jackknife errors: for a background that drifts "
+                        "with the plume, not a composition that changes")
     p.add_argument("--independent-errors", action="store_true",
                    help="ignore the error correlation of species fitted in one window "
                         "(for comparison with analyses before 2026-11-18)")
@@ -126,24 +127,24 @@ def run_analysis(results_dirs: list[str | Path], out_dir: str | Path,
     PlumeIRError
         For a folder that is not a results folder, an unknown gas, ...
     """
-    from plumeIR.provenance import package_versions
     settings = settings or AnalysisSettings()
     out_dir = Path(out_dir)
-    analyses = analyse_series(results_dirs, settings)
-    paths = write_analysis(analyses, out_dir, settings, package_versions())
+    analyses, paths = analyse_folder(results_dirs, out_dir, settings)
     if plots:
-        from plumeIR.plotting.analysis_report import save_composition_figures
-        paths += save_composition_figures(analyses, out_dir, settings)
+        from plumeIR.layouts.overview import overview_figures
+        from plumeIR.plotting.figure_sets import analysis_figures, save_figures
+        paths += save_figures({**overview_figures(analyses, settings),
+                               **analysis_figures(analyses, settings)}, out_dir)
     logger.info("%d files written to %s", len(paths), out_dir)
     if view:
-        from plumeIR.plotting.analysis_view import AnalysisView
+        from plumeIR.layouts.overview import AnalysisView
         AnalysisView.from_analysis(analyses[0], settings, interactive=True).hold()
     return paths
 
 
 def main(argv: list[str] | None = None) -> int:
     """
-    Entry point of ``plumeIR analyse`` and ``python -m plumeIR.analysis``.
+    Entry point of ``plumeIR analyse``.
 
     Parameters
     ----------
@@ -173,7 +174,8 @@ def main(argv: list[str] | None = None) -> int:
                                 reference=args.reference,
                                 gases=tuple(args.gases) if args.gases else None,
                                 exclude=tuple(args.exclude),
-                                min_r2=args.min_r2, jackknife=not args.no_jackknife,
+                                min_r2=args.min_r2,
+                                pooled=args.pooled,
                                 correlated=not args.independent_errors,
                                 min_visible=args.min_visible, plume_sigma=args.plume_sigma,
                                 background_degree=args.background_degree,

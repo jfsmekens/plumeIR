@@ -1,5 +1,5 @@
 """
-Tests for ``plumeIR plot`` (``plumeIR.plot_cli``), the figures it draws
+Tests for ``plumeIR plot`` (``plumeIR.cli.plot``), the figures it draws
 (``plumeIR.plotting.quantity_plots``) and the selection of spectra
 (``plumeIR.selection``).
 
@@ -17,18 +17,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import plumeIR.__main__ as cli
-from plumeIR import plot_cli
+import plumeIR.cli.main as cli
+import plumeIR.cli.plot as plot_cli
 from plumeIR.config.objects import LayerGeometry, SolarGeometry
 from plumeIR.exceptions import PlumeIRError
 from plumeIR.plotting.coloring import point_colors
-from plumeIR.plotting.quantity_plots import (
-    PlotOptions, default_series, fit_line, panel_limits, same_units, scatter_figure,
-    series_figure, series_panels,
-)
+from plumeIR.plotting.scatter import plot_scatter
+from plumeIR.plotting.quantity_plots import PlotOptions, fit_line, same_units
+from plumeIR.plotting.series import default_series, panel_limits, plot_series, series_panels
 from plumeIR.quantities import Quantity, QuantityError, QuantityTable
 from plumeIR.retrieval.results import _COLUMNS, ResultsTable
-from plumeIR.selection import Condition, SelectionError, select_spectra
+from plumeIR.selection import Condition, SelectionError, find_spectrum, select_spectra
 from plumeIR.units import molec_cm2_to_g_m2
 
 N = 40
@@ -68,7 +67,7 @@ def folder(tmp_path, monkeypatch) -> Path:
     """A results folder: only its tables are read here."""
     run = tmp_path / "run"
     run.mkdir()
-    monkeypatch.setattr(plot_cli, "load_results", lambda d, require_fits=True: SimpleNamespace(
+    monkeypatch.setattr(plot_cli, "read_results_folder", lambda d, require_fits=True: SimpleNamespace(
         table=_table(), fits=None, config={"geometry": LAYER}, results_dir=Path(d)))
     return run
 
@@ -126,6 +125,19 @@ class TestSelection:
             select_spectra(q, ["a", "b"], start="10:00")
 
 
+def test_find_spectrum_by_id_number_or_time():
+    assert find_spectrum(IDS, IDS[7]) == 7
+    assert find_spectrum(IDS, "1") == 0 and find_spectrum(IDS, "-1") == N - 1
+    assert find_spectrum(IDS, str(N)) == N - 1
+    assert find_spectrum(IDS, "09:58:44") == 4            # nearest: 09:58:40
+    assert find_spectrum(IDS, "2021-08-12T09:58:46") == 5
+    for bad in ("0", str(N + 1), f"-{N + 1}", "noon"):
+        with pytest.raises(SelectionError):
+            find_spectrum(IDS, bad)
+    with pytest.raises(SelectionError, match="not an id"):
+        find_spectrum(["a", "b"], "c")
+
+
 class TestQuantities:
 
     def test_every_window_of_an_ambiguous_name(self, q):
@@ -179,15 +191,15 @@ class TestScatter:
         x, y = q.resolve("SO2", IDS), q.resolve("HCl", IDS)
         fit = SimpleNamespace(slope=10.0, intercept=0.0, slope_err=1.0, n=3, method="siegel",
                               mswd=np.nan)
-        _, ax = scatter_figure(x, y, fit=fit)
+        _, ax = plot_scatter(x, y, fit=fit)
         assert ax.get_ylim()[1] < 1.2 * np.nanmax(y.values)
 
     def test_no_common_spectrum(self, q):
         x = q.resolve("SO2", IDS)
         with pytest.raises(PlumeIRError, match="no spectrum"):
-            scatter_figure(x, Quantity("a", np.full(N, np.nan)))
+            plot_scatter(x, Quantity("a", np.full(N, np.nan)))
         with pytest.raises(PlumeIRError, match="time"):
-            scatter_figure(q.resolve("time", IDS), x)
+            plot_scatter(q.resolve("time", IDS), x)
 
     def test_color_range(self):
         v = Quantity("a", np.arange(5.0))
@@ -202,12 +214,12 @@ class TestSeries:
     def test_default_panels(self, q):
         # plume_temp is a target but held
         assert default_series(q, IDS) == ["SO2", "HCl", "ASH", "R2"]
-        fig, axes = series_figure(q, IDS)
+        fig, axes = plot_series(q, ids=IDS)
         assert len(axes) == 4 and axes[-1].get_xlabel() == "Time (instrument clock)"
 
     def test_a_name_in_two_windows_is_one_panel(self, q):
         assert [len(p) for p in series_panels(q, IDS, ["SO2", "fov"])] == [1, 2]
-        _, axes = series_figure(q, IDS, ["fov"])
+        _, axes = plot_series(q, ["fov"], ids=IDS)
         assert [t.get_text() for t in axes[0].get_legend().get_texts()] == ["FIT0", "FIT1"]
 
     def test_overlay_needs_one_unit(self, q):
@@ -230,21 +242,68 @@ class TestSeries:
         ids = [IDS[i] for i in order]
         keep = order != 3
         c = point_colors(q.resolve("FIT0_R2", [i for i, k in zip(ids, keep) if k]))
-        _, (ax,) = series_figure(q, ids, ["HCl"], PlotOptions(errors=False), keep, c)
+        _, (ax,) = plot_series(q, ["HCl"], ids=ids, errors=False, keep=keep, colors=c)
         sc = ax.collections[0]
         np.testing.assert_allclose(sc.get_offsets()[:, 1], np.delete(0.04 * SO2, 3))
         np.testing.assert_allclose(sc.get_facecolors(), c.rgba[np.argsort(
             [i for i, k in zip(ids, keep) if k])])
 
+    def test_axes_given_must_match_the_panels(self, q):
+        from matplotlib.figure import Figure
+        axes = Figure().subplots(2, 1)
+        fig, drawn = plot_series(q, ["SO2", "HCl"], axes, ids=IDS)
+        assert drawn == list(axes) and fig is axes[0].figure
+        with pytest.raises(PlumeIRError, match="3 axes given"):
+            plot_series(q, ["SO2", "HCl"], Figure().subplots(3, 1), ids=IDS)
+
+    def test_quantity_table_needs_ids(self, q):
+        with pytest.raises(PlumeIRError, match="needs ids"):
+            plot_series(q, ["SO2"])
+
+    def test_scaled_needs_series_results(self, q):
+        with pytest.raises(PlumeIRError, match="SeriesResults"):
+            plot_series(q, ["SO2"], ids=IDS, scaled=True)
+
+    @staticmethod
+    def _join_line(ax):
+        from plumeIR.plotting.series import JOIN_WIDTH
+        found = [l for l in ax.lines if l.get_linewidth() == JOIN_WIDTH]
+        return found[0] if found else None
+
+    def test_join_is_on_by_default(self, q):
+        """On since 2026-12-11 (developer), once it broke at every hole."""
+        _, (ax,) = plot_series(q, ["HCl"], ids=IDS)
+        assert self._join_line(ax) is not None
+        _, (ax,) = plot_series(q, ["HCl"], ids=IDS, join=False)
+        assert self._join_line(ax) is None
+
+    def test_join_breaks_where_a_spectrum_is_dropped(self, q):
+        """Never joins two spectra that are not consecutive (developer, 2026-12-11)."""
+        keep = np.ones(N, bool)
+        keep[[10, 11]] = False
+        _, (ax,) = plot_series(q, ["HCl"], ids=IDS, keep=keep, join=True)
+        y = self._join_line(ax).get_ydata()
+        assert len(y) == keep.sum() + 1 and np.flatnonzero(np.isnan(y)).tolist() == [10]
+        np.testing.assert_allclose(np.delete(y, 10), 0.04 * SO2[keep])
+
+    def test_join_breaks_at_a_failed_fit_and_is_lighter(self, q):
+        from matplotlib.colors import to_rgb
+        from plumeIR.constants import PLOT_COLORS
+        _, (ax,) = plot_series(q, ["SO2"], ids=IDS, join=True)
+        line = self._join_line(ax)
+        assert np.flatnonzero(np.isnan(line.get_ydata())).tolist() == [5]
+        assert np.all(np.array(to_rgb(line.get_color())) >= np.array(to_rgb(PLOT_COLORS["SO2"])))
+        assert line.get_zorder() < 2          # beneath the points and bars
+
     def test_utc_unknown(self, q):
         with pytest.raises(QuantityError, match="UTC"):
-            series_figure(q, IDS, ["SO2"], PlotOptions(utc=True))
+            plot_series(q, ["SO2"], ids=IDS, utc=True)
 
     def test_numbers_without_times(self):
         t = _table()
         t.df["spectrum_id"] = t.df["spectrum_id"].map({s: f"s{i}" for i, s in enumerate(IDS)})
-        _, axes = series_figure(QuantityTable.from_table(t, LAYER),
-                                [f"s{i}" for i in range(N)], ["SO2"])
+        _, axes = plot_series(QuantityTable.from_table(t, LAYER), ["SO2"],
+                              ids=[f"s{i}" for i in range(N)])
         assert axes[-1].get_xlabel() == "Spectrum number"
 
 
@@ -266,7 +325,7 @@ class TestCommand:
         assert files == [f"scatter_{n}_by_FIT0_R2.{e}" for n in ("FIT0_fov_FIT1_fov", "HCl_SO2")
                          for e in ("csv", "png")]
         out = capsys.readouterr().out
-        assert "HCl/SO2 = 0.04" in out and "quick look" in out and "of 40 spectra" in out
+        assert "HCl/SO2 = 0.04" in out and "of 40 spectra" in out and "quick look" not in out
         t = pd.read_csv(folder / "plots" / "scatter_HCl_SO2_by_FIT0_R2.csv")
         assert list(t) == ["spectrum_id", "SO2", "SO2.err", "HCl", "HCl.err", "FIT0_R2"]
         assert (t["FIT0_R2"] > 0.85).all() and len(t) == (R2 > 0.85).sum()
@@ -280,6 +339,9 @@ class TestCommand:
                                                          "series_SO2_fov.pdf"]
         assert list(pd.read_csv(out / "series_SO2_fov.csv"))[3:] == [
             "FIT0_fov", "FIT0_fov.err", "FIT1_fov", "FIT1_fov.err"]
+        assert cli.main(["plot", str(folder), "series", "SO2", "--no-join",
+                         "--output-dir", str(out)]) == 0
+        assert (out / "series_SO2_points.png").exists()
 
     @pytest.mark.parametrize("argv", [
         ["ratio", "SO2"], ["ratio", "a:b"], ["ratio", "HCl:SO2:CO"], ["ratio", "fov:SO2"],
@@ -292,15 +354,6 @@ class TestCommand:
 
     def test_not_a_results_folder(self, tmp_path):
         assert cli.main(["plot", str(tmp_path), "list"]) == 1
-
-    def test_the_quoted_ratio_is_shown(self, folder, capsys):
-        (folder / "analysis").mkdir()
-        pd.DataFrame({"gas": ["SO2", "HCl"], "unit": "mol/mol", "pooled": [np.nan, 0.031],
-                      "pooled_err": [np.nan, 0.002]}).to_csv(
-            folder / "analysis" / "ratios.csv", index=False)
-        assert cli.main(["plot", str(folder), "ratio", "HCl:SO2", "SO2:HCl", "ASH:SO2"]) == 0
-        out = capsys.readouterr().out
-        assert out.count("quoted: 0.031 ± 0.002") == 1       # not upside down, nor the aerosol
 
     def test_errors_are_correlated_within_a_window(self):
         fits = SimpleNamespace(spectrum_ids=IDS[::-1],

@@ -1,6 +1,6 @@
 # plumeIR
 
-> **Pre-release (3.0.0rc7).** This is a preview of plumeIR v3 on the
+> **Pre-release (3.0.0rc8).** This is a preview of plumeIR v3 on the
 > `v3-preview` branch, published so it can be tried before release. Results
 > and config keys may still change. The stable version is v2.0, on `main`
 > and at tag `v2.0`.
@@ -202,21 +202,24 @@ when the run ends. Results go to `plumeIR_results/layer_<date>-<time>/`.
 | plot any retrieved quantity | `plumeIR plot RESULTS_FOLDER ratio HCl:SO2` |
 | check a solar config before fitting | `plumeIR sun CONFIG` |
 
-The same run from Python, without a results folder:
+The same run from Python:
 
 ```python
-from plumeIR.pipeline import run_from_config
+import plumeIR
 
 if __name__ == "__main__":
-    table = run_from_config("examples/layer.ini")
-    print(table.wide())
+    results = plumeIR.run("examples/layer.ini")  # writes the results folder; save=False keeps it in memory
+    print(results.table.wide())
 ```
+
+Reopening a results folder, the plot functions and the analysis from a
+script or a notebook: [From Python](docs/USAGE.md#from-python).
 
 ## Documentation
 
 | Document | For |
 |---|---|
-| [docs/USAGE.md](docs/USAGE.md) | the command line, the output files, the composition analysis, a solar walkthrough |
+| [docs/USAGE.md](docs/USAGE.md) | the command line, the output files, the composition analysis, Python, a solar walkthrough |
 | [docs/CONFIG_GUIDE.md](docs/CONFIG_GUIDE.md) | how to write a config: what to measure, how to choose windows, worked examples, common mistakes |
 | [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) | every config key |
 | [CHANGELOG.md](CHANGELOG.md) | moving from v2, and what changed in each preview |
@@ -238,7 +241,7 @@ v3.0 has been checked on real datasets against independent results.
 |---|---|---|---|
 | layer, single beam | 418 MIDAC spectra against a lava source, 2021-08-11, windows SO2 / HCl / CO+CO2 | plumeIR v2 rerun with matched settings | SO2 v3/v2 1.007 (R 0.997). HCl (1.90), CO (1.69) and CO2 (1.47) differ, in part by v2's known ILS faults (CHANGELOG) |
 | emission, absolute radiance | 300 Bruker spectra, Stromboli, 2019-09-11, 750-1250 cm⁻¹, SO2 + ash + H2SO4 | the earlier emission code's fits of the same spectra | SO2 r = 0.97, v3/earlier 0.83; ash events agree in timing (r 0.85) |
-| solar | 556 hand-tracked MIDAC spectra, Geldingadalir (Fagradalsfjall), 2021-08-12, windows SO2 / HCl / N2O | an earlier solar code's fits of the same spectra | SO2 r = 0.99, v3/earlier 0.91 (1.01 without the solar line spectrum, which v3 adds); HCl/SO2 per spectrum, median 0.041 against 0.040. By York regression, HCl/SO2 0.0280 ± 0.0016 on this series and 0.0286 ± 0.0026 on a second of the same day (0.0279 and 0.0304 from full-sun spectra) |
+| solar | 556 hand-tracked MIDAC spectra, Geldingadalir (Fagradalsfjall), 2021-08-12, windows SO2 / HCl / N2O | an earlier solar code's fits of the same spectra | SO2 r = 0.99, v3/earlier 0.91 (1.01 without the solar line spectrum, which v3 adds); HCl/SO2 per spectrum, median 0.041 against 0.040. By ODR, HCl/SO2 0.0280 ± 0.0016 on this series and 0.0286 ± 0.0026 on a second of the same day (0.0279 and 0.0304 from full-sun spectra) |
 
 All spectra converge in the layer and emission datasets; in the solar one,
 the 37 spectra with less than a fifth of the sun in view are skipped and

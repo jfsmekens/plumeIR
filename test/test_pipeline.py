@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import plumeIR.pipeline as pipeline
+import plumeIR.series.prepare as pipeline
 import plumeIR.reference as reference
 from plumeIR.config.builder import build_data_config
 from plumeIR.exceptions import PlumeIRError
@@ -25,7 +25,6 @@ from plumeIR.config.objects import (
     LayerGeometry, ModelConfig, PreprocessConfig, Retrieval, SolarGeometry,
 )
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
-from plumeIR.pipeline import run_from_config
 from plumeIR.reference import build_reference_for
 
 
@@ -88,7 +87,7 @@ def test_build_reference_for_unknown_geometry():
 
 
 # =============================================================================
-# run_from_config — wiring
+# prepare → stream → collect — wiring
 # =============================================================================
 
 def _fake_cfg():
@@ -117,7 +116,7 @@ def _patch_heavy_steps(monkeypatch, cfg, spectra=("S1", "S2")):
     monkeypatch.setattr(pipeline, "load_spectra", lambda data: list(spectra))
 
 
-def test_run_from_config_wiring(monkeypatch):
+def test_prepare_stream_collect_wiring(monkeypatch):
     cfg, window, pset = _fake_cfg()
     captured = {}
     _patch_heavy_steps(monkeypatch, cfg)
@@ -134,7 +133,8 @@ def test_run_from_config_wiring(monkeypatch):
     monkeypatch.setattr(pipeline, "iter_retrieval", fake_iter)
     monkeypatch.setattr(pipeline, "collect_results", fake_collect)
 
-    out = run_from_config("dummy.ini", parallel=True, n_workers=3)
+    setup = pipeline.prepare_run("dummy.ini")
+    out = pipeline.collect_run(setup, pipeline.stream_run(setup, parallel=True, n_workers=3))
     assert out == "RESULTS"
     # References / params / windows keyed by window label.
     assert captured["refs"] == {"FIT0": "REF::FIT0"}
@@ -159,6 +159,24 @@ def test_prepare_run_accepts_built_config(monkeypatch):
     assert setup.n_spectra == 2
 
 
+def test_prepare_run_takes_spectra_in_memory(monkeypatch):
+    """Spectra handed over replace the data folder, and are preprocessed alike."""
+    cfg, window, pset = _fake_cfg()
+    _patch_heavy_steps(monkeypatch, cfg)
+    monkeypatch.setattr(pipeline, "load_spectra", lambda data: pytest.fail("read the folder"))
+    seen = {}
+
+    def fake_preprocess(raw, geometry, data, pre):
+        seen["raw"] = list(raw)
+        return list(raw)
+
+    monkeypatch.setattr(pipeline, "preprocess_spectra", fake_preprocess)
+    setup = pipeline.prepare_run(cfg, spectra=["A", "B", "C"])
+    assert seen["raw"] == ["A", "B", "C"] and setup.n_spectra == 3
+    with pytest.raises(pipeline.PlumeIRError, match="No spectra"):
+        pipeline.prepare_run(cfg, spectra=[])
+
+
 def test_stream_run_and_collect_run(monkeypatch):
     """stream_run forwards the setup; collect_run takes a partial item list."""
     cfg, window, pset = _fake_cfg()
@@ -179,11 +197,11 @@ def test_stream_run_and_collect_run(monkeypatch):
     assert items == ["A"] and w == setup.windows and g is setup.geometry
 
 
-def test_run_from_config_no_spectra(monkeypatch):
+def test_prepare_run_no_spectra(monkeypatch):
     cfg, _, _ = _fake_cfg()
     _patch_heavy_steps(monkeypatch, cfg, spectra=())
     with pytest.raises(PlumeIRError, match="No spectra"):
-        run_from_config("dummy.ini")
+        pipeline.prepare_run("dummy.ini")
 
 
 def test_no_spectra_fails_before_any_reference_is_built(monkeypatch):
@@ -197,4 +215,4 @@ def test_no_spectra_fails_before_any_reference_is_built(monkeypatch):
 
     monkeypatch.setattr(pipeline, "build_reference_for", must_not_build)
     with pytest.raises(PlumeIRError, match="No spectra found in"):
-        run_from_config("dummy.ini")
+        pipeline.prepare_run("dummy.ini")

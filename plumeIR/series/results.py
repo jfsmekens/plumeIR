@@ -1,61 +1,62 @@
 """
-Series state: the numbers a live display shows, with no drawing.
+A series' results as they accumulate: target columns, errors, ratios and
+their backgrounds, and every fit.
 
-A :class:`SeriesState` is fed one streamed result at a time
-(``pipeline.stream_run`` → :meth:`SeriesState.add`), a finished series' table
-(:meth:`SeriesState.from_table`), or a results folder
-(:meth:`SeriesState.from_results_dir`, which also holds every stored fit, so
-:meth:`SeriesState.select` can show any spectrum: the inspector), and holds
+:class:`SeriesResults` is fed one streamed result at a time
+(``stream_run`` → :meth:`SeriesResults.add`), or built from a finished series'
+table (:meth:`SeriesResults.from_table`) or results folder
+(:meth:`SeriesResults.from_stored`).  It holds
 
-* the latest fit per window (measured and model spectra, R²), or the
-  selected spectrum's when inspecting,
-* the target columns of every spectrum received, in input order,
-* the gas-ratio regressions over the latest ``scroll`` spectra or over all,
+* the target columns and their 1σ errors of every spectrum received, in input
+  order whatever order they arrived in,
+* the error correlation of each ratio whose two species are fitted in one
+  window (from the fit covariance),
 * the ambient background column of each gas, where it is known (layer
-  geometry: a VMR over the path at the ambient P and T).
+  geometry: a VMR over the path at the ambient P and T),
+* the gas-ratio lines over the latest ``last`` spectra or over all
+  (:func:`plumeIR.regression.fit_ratio`), and
+* every spectrum's fits.
 
-It imports no matplotlib.  The panels (``plotting/panels.py``) read it, and so
-does any other client (the command line, a GUI), so all show the same slopes.
-Columns come from :class:`~plumeIR.retrieval.results.ResultsTable`, the same
-conversion that writes the run's CSV, so a live run and the same series reloaded
-from ``results_long.csv`` give identical numbers.
+It imports no plotting module: the ratios of ``summary.txt`` come from
+:meth:`final_ratios`, and any display (the command line's canvas, the
+inspector, a GUI) reads the same object.  Columns come from
+:class:`~plumeIR.retrieval.results.ResultsTable`, the same conversion that
+writes the series' CSV, so a live run and the same series reloaded from
+``results_long.csv`` give identical numbers.
 
-The ratio regressions follow v2's analysis canvas
+Moved from ``plotting/state.py::SeriesState`` on 2026-12-09; the code of every number is unchanged.
+
+The ratio lines follow v2's analysis canvas
 (``plumeIR_v2_archive/plotting.py::updateAnalysisCanvas``, lines 330-393):
-Siegel repeated medians by default, Theil-Sen, or orthogonal distance
-regression; at least three points.  Two departures: failed fits are left out
+orthogonal distance regression (ODR) by default, Siegel repeated medians or
+Theil-Sen; at least three points.  Two departures: failed fits are left out
 (v2 kept whatever value a failed fit had), and ODR is weighted by both
 columns' fit errors when every error is finite and positive.  ODR is solved
 by York et al. (2004) (``plumeIR.regression.york_fit``), which minimises the
-same objective as ``scipy.odr`` for a straight line; ``scipy.odr`` is removed
-in SciPy 1.19.
+same objective as ``scipy.odr`` for a straight line.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Sequence
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from plumeIR.config.objects import (
-    DUAL_ATM_SUFFIX, RATIO_REGRESSIONS, LayerGeometry, PlotConfig,
-    SolarGeometry,
-)
+from plumeIR.analysis.data import ambient_column
+from plumeIR.config.objects import DUAL_ATM_SUFFIX, LayerGeometry, PlotConfig
 from plumeIR.constants import POSSIBLE_AEROSOLS, POSSIBLE_GASES
 from plumeIR.quantities import Quantity, QuantityError, QuantityTable, spectrum_times
+from plumeIR.regression import (
+    MAX_CORRELATION, RATIO_REGRESSIONS, RatioFit, fit_correlation, fit_ratio,
+)
 from plumeIR.retrieval.results import (
     COL_KIND, COL_PARAM, COL_SCD, COL_SCD_ERR, COL_SPECIES, COL_SPECTRUM,
     COL_SUCCESS, COL_WINDOW, ResultsTable,
 )
-from plumeIR.spectra.spectrum import SpectrumType
-from plumeIR.analysis.data import ambient_column
-from plumeIR.plotting.coloring import PointColors, point_colors
-from plumeIR.plotting.ratio_fit import MAX_CORRELATION, RatioFit, fit_correlation, fit_ratio
-from plumeIR.selection import Selection, select_spectra
+from plumeIR.series.names import SUMMARY_NAME
 from plumeIR.standards import BACKGROUND_VMR
 from plumeIR.units import molec_cm2_to_g_m2
 
@@ -109,20 +110,19 @@ def series_names(quantities: QuantityTable, names: Iterable[str],
     return list(dict.fromkeys(out))
 
 
-class SeriesState:
+class SeriesResults:
     """
-    Accumulated results of a series, as a live display needs them.
+    Accumulated results of a series.
 
     Parameters
     ----------
     targets : sequence of str
         Species whose columns are tracked, in display order.
     ratios : sequence of (str, str)
-        ``(y, x)`` pairs to regress.  Both species must be in ``targets``.
-    scroll : int
-        Number of latest spectra regressed while live.
+        ``(y, x)`` pairs whose error correlation is tracked and whose lines
+        :meth:`final_ratios` gives.  Both species must be in ``targets``.
     regression : str
-        One of ``RATIO_REGRESSIONS``.
+        One of ``RATIO_REGRESSIONS``: the default line of :meth:`ratio_fit`.
     n_spectra : int or None
         Spectra the run will fit, if known.
     windows, params, geometry
@@ -135,11 +135,9 @@ class SeriesState:
     rh : float or None
         Relative humidity [%] for the H2O background.
     dual : iterable of str or None
-        Target gases fitted in both roles in their window (14b), whose target
-        is the plume part alone: background 0.  Found from ``windows`` when
-        those are given; :meth:`from_table` finds them from the table.
-    color_by : str or None
-        Colour of the ratio points (:attr:`color_by`).
+        Target gases fitted in both roles in their window, whose target is
+        the plume part alone: background 0.  Found from ``windows`` when those
+        are given; :meth:`from_table` finds them from the table.
     quantities : QuantityTable or None
         Every per-spectrum quantity of the series, by name; from ``windows``
         and ``params`` when ``None``, filled by :meth:`add`.
@@ -149,17 +147,16 @@ class SeriesState:
     Notes
     -----
     Spectra are kept in input order (``SpectrumFits.index``) whatever order
-    they arrive in, so a parallel run's series and scroll window are the same
-    as a serial run's once it completes.  The *newest* point is the one that
-    arrived last.
+    they arrive in, so a parallel run's columns are the same as a serial
+    run's once it completes.  The *newest* spectrum is the one that arrived
+    last.
     """
 
     def __init__(
         self,
         targets: Sequence[str],
         ratios: Sequence[tuple[str, str]] = (),
-        scroll: int = 200,
-        regression: str = "siegel",
+        regression: str = "odr",
         n_spectra: int | None = None,
         windows: dict | None = None,
         params: dict | None = None,
@@ -167,7 +164,6 @@ class SeriesState:
         background: dict | None = None,
         rh: float | None = None,
         dual: Iterable[str] | None = None,
-        color_by: str | None = None,
         quantities: QuantityTable | None = None,
         dry_air=None,
     ) -> None:
@@ -179,7 +175,6 @@ class SeriesState:
         if regression not in RATIO_REGRESSIONS:
             raise ValueError(f"Unknown ratio regression {regression!r}")
         self.ratios: list[tuple[str, str]] = [tuple(p) for p in ratios]
-        self.scroll = int(scroll)
         self.regression = regression
         self.n_spectra = n_spectra
         self.window_labels: list[str] = list(windows) if windows else []
@@ -193,28 +188,35 @@ class SeriesState:
         self.quantities = quantities if quantities is not None else QuantityTable.for_windows(
             self._windows, self._params, geometry)
         self._dry_air = dry_air
-        self.color_by = color_by
         self.dual: set[str] = set(dual or ()) | {
             g for w in self._windows.values() if w is not None
             for g in w.dual_gases if g in w.targets}
 
-        self.latest_fits: dict = {}          # window label → FitResult
+        #: Every stored fit of a finished series (``FitArchive``), or ``None``.
+        self.archive = None
+        #: Every spectrum acquired, in input order, including those skipped
+        #: before fitting; ``None`` when every one acquired is fitted.  Pauses
+        #: and line breaks are judged on it (``plumeIR.segments``).
+        self.acquired_ids: list[str] | None = None
+        #: The results folder written or read, or ``None``.
+        self.results_dir = None
+        #: The long results table of a finished series (``ResultsTable``), or ``None``.
+        self.table: ResultsTable | None = None
+        #: The config objects of a finished series (as ``build_from_raw``), or ``None``.
+        self.config: dict | None = None
+        #: The text of ``summary.txt``, or ``None``.
+        self.summary: str | None = None
+        #: The composition analysis (``SeriesAnalysis``) of ``run(..., analyse=True)``, or ``None``.
+        self.analysis = None
+        #: Window label → ``FitWindowConfig`` of a finished series.
+        self.window_configs: dict = {}
+        #: Each received spectrum's fits by window label, in arrival order (live).
+        self._fits: list[dict] = []
+        #: The newest fit of every window, by window label (live).
+        self.latest_fits: dict = {}
         self.latest_spectrum = None          # Spectrum of the newest item
         self.latest_id: str | None = None    # its spectrum_id
         self.latest_position: int | None = None   # its input index
-
-        #: Quantities of the time series panel.
-        self.series: list[str] = list(self.targets)
-        #: The spectra to show (:meth:`set_filter`), and whether that is on.
-        self.selection: Selection | None = None
-        self.filter_on = False
-
-        # Inspection (from_results_dir): every stored fit, and the spectrum shown.
-        self.archive = None                  # output.FitArchive
-        self.results_dir: Path | None = None     # the folder it was read from
-        self.window_configs: dict = {}       # label → FitWindowConfig, for titles
-        self.selected: int | None = None     # input-order index shown
-        self._spec_type = None               # SpectrumType of the selected one
 
         self._order: list[int] = []
         self._ids: list[str] = []
@@ -235,19 +237,19 @@ class SeriesState:
     # ------------------------------------------------------------------
 
     @classmethod
-    def for_run(cls, setup, plot: PlotConfig | None = None) -> "SeriesState":
+    def for_setup(cls, setup, plot: PlotConfig | None = None) -> "SeriesResults":
         """
-        An empty state for a prepared run, to be fed with :meth:`add`.
+        Empty results for a prepared run, to be fed with :meth:`add`.
 
         Parameters
         ----------
         setup : RunSetup
-            From ``pipeline.prepare_run``.
+            From :func:`plumeIR.series.prepare.prepare_run`.
         plot : PlotConfig or None
             Ratio settings; ``setup.plot`` if ``None``.
         """
         plot = plot or setup.plot
-        from plumeIR.output import observation_table
+        from plumeIR.series.folder import observation_table
 
         targets = [t for w in setup.windows.values() for t in w.targets]
         quantities = QuantityTable.for_windows(setup.windows, setup.params, setup.geometry)
@@ -255,21 +257,28 @@ class SeriesState:
         report = setup.preprocess_report
         if report is not None and report.measured:
             quantities.add_preprocess(report.table)
-        return cls(targets, ratios=plot.ratios, scroll=plot.scroll,
-                   regression=plot.regression, n_spectra=setup.n_spectra,
-                   windows=setup.windows, params=setup.params,
-                   geometry=setup.geometry, background=plot.background,
-                   rh=plot.rh, color_by=plot.color_by, quantities=quantities,
-                   dry_air=setup.dry_air)
+        out = cls(targets, ratios=plot.ratios, regression=plot.regression,
+                  n_spectra=setup.n_spectra, windows=setup.windows,
+                  params=setup.params, geometry=setup.geometry,
+                  background=plot.background, rh=plot.rh, quantities=quantities,
+                  dry_air=setup.dry_air)
+        # Every spectrum is loaded before the first fit, so a live run knows
+        # them all (and their times) from the start.
+        if report is not None and report.measured and COL_SPECTRUM in report.table:
+            out.acquired_ids = report.table[COL_SPECTRUM].astype(str).tolist()
+        else:
+            from plumeIR.retrieval.run import spectrum_id
+            out.acquired_ids = [spectrum_id(s) for s in setup.spectra]
+        return out
 
     @classmethod
     def from_table(cls, table: ResultsTable, plot: PlotConfig | None = None,
-                   geometry=None, quantities: QuantityTable | None = None) -> "SeriesState":
+                   geometry=None, quantities: QuantityTable | None = None) -> "SeriesResults":
         """
-        The state of a finished series, from its results table.
+        The results of a finished series, from its results table.
 
-        Fits (spectra and models) are not in a table, so ``latest_fits`` stays
-        empty; the columns and ratios are complete.
+        Fits (spectra and models) are not in a table, so no fits are held;
+        the columns and ratios are complete.
 
         Parameters
         ----------
@@ -292,64 +301,56 @@ class SeriesState:
                 if ((df[COL_PARAM] == sp + DUAL_ATM_SUFFIX)
                     & df[COL_WINDOW].isin(rows.loc[rows[COL_SPECIES] == sp,
                                                    COL_WINDOW])).any()]
-        state = cls(targets, ratios=plot.ratios, scroll=plot.scroll,
-                    regression=plot.regression, geometry=geometry,
-                    background=plot.background, rh=plot.rh, dual=dual,
-                    quantities=(quantities if quantities is not None
-                                else QuantityTable.from_table(table, geometry)))
-        try:
-            state.color_by = plot.color_by
-        except QuantityError as exc:       # e.g. never measured: not worth the plots
-            logger.warning("*PLOT color_by: %s", exc)
+        out = cls(targets, ratios=plot.ratios, regression=plot.regression,
+                  geometry=geometry, background=plot.background, rh=plot.rh,
+                  dual=dual,
+                  quantities=(quantities if quantities is not None
+                              else QuantityTable.from_table(table, geometry)))
         groups = rows.groupby(COL_SPECTRUM, sort=False)
-        state.n_spectra = groups.ngroups
+        out.n_spectra = groups.ngroups
         for position, (sid, group) in enumerate(groups):
-            state._add_rows(group, position, sid)
-        return state
+            out._add_rows(group, position, sid)
+        return out
 
     @classmethod
-    def from_results_dir(cls, results_dir: str | Path, plot: PlotConfig | None = None
-                     ) -> "SeriesState":
+    def from_stored(cls, stored, plot: PlotConfig | None = None) -> "SeriesResults":
         """
-        The state of a finished series, from its results folder, ready to inspect.
+        The results of a finished series, from its reopened results folder.
 
         Columns and ratios as :meth:`from_table`, with the run's own ``*PLOT``
         settings and geometry (from its ``config.ini``), plus every stored fit
-        (``fits.npz``).  The first spectrum is selected; :meth:`select` moves
-        to another.  Nothing is refitted.
+        (``fits.npz``) and the ratios' error correlations from their
+        covariances.  Nothing is refitted.
 
         Parameters
         ----------
-        results_dir : str or Path
-            A folder written by a run (``plumeIR.output``).
+        stored : StoredResults
+            From :func:`plumeIR.series.folder.read_results_folder`; without
+            fits (``fits.npz``), no spectrum's fits are held.
         plot : PlotConfig or None
             Ratio settings to use instead of the run's own.
-
-        Raises
-        ------
-        ResultsFolderError
-            If the folder cannot be reopened, e.g. it has no ``fits.npz``
-            (``plumeIR.output.load_results``).
         """
-        from plumeIR.output import load_results
+        from plumeIR.series.folder import read_quantities
 
-        stored = load_results(results_dir)
         cfg = stored.config
-        state = cls.from_table(stored.table, plot or cfg.get("plot") or PlotConfig(),
-                               geometry=cfg["geometry"],
-                               quantities=QuantityTable.from_results(stored))
+        out = cls.from_table(stored.table, plot or cfg.get("plot") or PlotConfig(),
+                             geometry=cfg["geometry"],
+                             quantities=read_quantities(stored))
         windows = {w.label: w for w in cfg["windows"]}
-        state.window_configs = {w: windows[w] for w in stored.fits.windows
-                                if w in windows}
-        state.dual |= {g for w in state.window_configs.values()
-                       for g in w.dual_gases if g in w.targets}
-        state.window_labels = list(stored.fits.windows)
-        state.archive = stored.fits
-        state._read_correlations()
-        state.results_dir = stored.results_dir
-        if len(stored.fits):
-            state.select(0)
-        return state
+        labels = list(stored.fits.windows) if stored.fits is not None else list(windows)
+        out.window_configs = {w: windows[w] for w in labels if w in windows}
+        out.dual |= {g for w in out.window_configs.values()
+                     for g in w.dual_gases if g in w.targets}
+        out.window_labels = labels
+        out.archive = stored.fits
+        out.acquired_ids = stored.acquired
+        out._read_correlations()
+        out.results_dir = stored.results_dir
+        out.table = stored.table
+        out.config = cfg
+        summary = Path(stored.results_dir) / SUMMARY_NAME
+        out.summary = summary.read_text(encoding="utf-8") if summary.is_file() else None
+        return out
 
     def _read_correlations(self) -> None:
         """Error correlations of the ratios, from the stored fits' covariances."""
@@ -370,13 +371,10 @@ class SeriesState:
         q = self.quantity(name)
         return q.window, q.name.removeprefix(f"{q.window}_")
 
-    # ------------------------------------------------------------------
-    # What is shown of a finished series
-    # ------------------------------------------------------------------
-
-    def set_ratios(self, pairs: Iterable[tuple[str, str]]) -> None:
+    def track_ratios(self, pairs: Iterable[tuple[str, str]]) -> None:
         """
-        Show these ``(y, x)`` pairs of a finished series: any quantities.
+        Track these ``(y, x)`` pairs of a finished series instead: any
+        quantities.
 
         Raises
         ------
@@ -389,37 +387,6 @@ class SeriesState:
         self._fit_cache.clear()
         self._read_correlations()
 
-    def set_series(self, names: Iterable[str]) -> None:
-        """
-        Show these quantities of a finished series in the time series panel.
-
-        Raises
-        ------
-        QuantityError
-            As :func:`series_names`.
-        """
-        self.series = series_names(self.quantities, names, self.targets)
-
-    def set_filter(self, where: Sequence[str] = (), start: str | None = None,
-                   stop: str | None = None) -> None:
-        """
-        Show and regress only some spectra of a finished series
-        (``plumeIR.selection.select_spectra``); :attr:`filter_on` turns it off
-        and on again.
-
-        Raises
-        ------
-        SelectionError, QuantityError
-        """
-        self.selection = select_spectra(self.quantities, self.spectrum_ids, where, start, stop)
-        self.filter_on = True
-        self._fit_cache.clear()
-
-    @property
-    def kept(self) -> np.ndarray | None:
-        """Which spectra the filter keeps, in input order; ``None`` while it is off."""
-        return self.selection.keep if self.filter_on and self.selection is not None else None
-
     def quantity(self, name: str) -> Quantity:
         """A quantity of the received spectra, in input order (cached)."""
         hit = self._quantity_cache.get(name)
@@ -427,77 +394,6 @@ class SeriesState:
             hit = (self.n_received, self.quantities.resolve(name, self.spectrum_ids))
             self._quantity_cache[name] = hit
         return hit[1]
-
-    # ------------------------------------------------------------------
-    # Inspection
-    # ------------------------------------------------------------------
-
-    @property
-    def can_select(self) -> bool:
-        """Whether every spectrum's fits are held (:meth:`from_results_dir`)."""
-        return self.archive is not None
-
-    def select(self, k: int) -> int:
-        """
-        Show the ``k``-th spectrum (input order): its fits become
-        :attr:`latest_fits`, and it is the highlighted ratio point.
-
-        Parameters
-        ----------
-        k : int
-            Clipped to ``0 … n_received-1``.
-
-        Returns
-        -------
-        int
-            The index selected.
-
-        Raises
-        ------
-        RuntimeError
-            If the state holds no stored fits.
-        """
-        if self.archive is None:
-            raise RuntimeError("This SeriesState holds no stored fits; build it "
-                               "with SeriesState.from_results_dir to select spectra")
-        k = int(np.clip(k, 0, len(self.archive) - 1))
-        self.selected = k
-        self.latest_fits = self.archive.fits(k)
-        self.latest_id = self.archive.spectrum_ids[k]
-        self.latest_position = int(self.archive.spectrum_index[k])
-        name = self.archive.spec_types[k]
-        self._spec_type = SpectrumType[name] if name in SpectrumType.__members__ else None
-        return k
-
-    def deselect(self) -> None:
-        """Highlight no spectrum; the fits shown stay the last selected one's."""
-        self.selected = None
-
-    @property
-    def spec_type(self):
-        """``SpectrumType`` of the spectrum whose fits are shown, or ``None``."""
-        if self._spec_type is not None:
-            return self._spec_type
-        return getattr(self.latest_spectrum, "spec_type", None)
-
-    def nearest(self, t) -> int:
-        """
-        Input-order index of the spectrum nearest in time (or number) to ``t``,
-        of those the filter keeps.
-
-        Parameters
-        ----------
-        t : float or numpy.datetime64
-            On the axis of :meth:`times`.
-        """
-        times = self.times()
-        if np.issubdtype(times.dtype, np.datetime64):
-            d = np.abs((times - np.datetime64(t, "ns")).astype("int64").astype(float))
-        else:
-            d = np.abs(times - float(t))
-        if self.kept is not None:
-            d = np.where(self.kept, d, np.inf)
-        return int(np.argmin(d))
 
     # ------------------------------------------------------------------
     # Feeding
@@ -510,21 +406,22 @@ class SeriesState:
         Raises
         ------
         RuntimeError
-            If the state was built without the run's windows and parameters
+            If the results were built without the run's windows and parameters
             (:meth:`from_table`).
         """
         if not self._windows:
-            raise RuntimeError("This SeriesState has no windows or parameters; "
-                               "build it with SeriesState.for_run to add results")
+            raise RuntimeError("These SeriesResults have no windows or parameters; "
+                               "build them with SeriesResults.for_setup to add results")
         fits = list(item.fits)
         table = ResultsTable.from_fits(fits, self._windows, self._params,
                                        self._geometries, self._dry_air)
         self.quantities.add(table.df)
         rows = table.targets()
         sid = fits[0].spectrum_id if fits else str(item.index)
-        self._add_rows(rows, item.index, sid, {fr.window_label: fr for fr in fits})
-        for fr in fits:
-            self.latest_fits[fr.window_label] = fr
+        by_window = {fr.window_label: fr for fr in fits}
+        self._add_rows(rows, item.index, sid, by_window)
+        self._fits.append(by_window)
+        self.latest_fits.update(by_window)
         self.latest_spectrum = item.spectrum
         if item.n_spectra:
             self.n_spectra = item.n_spectra
@@ -577,6 +474,44 @@ class SeriesState:
         """Spectra received so far."""
         return len(self._order)
 
+    @property
+    def newest(self) -> int | None:
+        """Input-order position (in :attr:`spectrum_ids`) of the spectrum that
+        arrived last, or ``None`` before any."""
+        if not self._order:
+            return None
+        return int(np.flatnonzero(self._sort() == len(self._order) - 1)[0])
+
+    def fits(self, k: int) -> dict:
+        """
+        Every window's fit of the ``k``-th spectrum (input order), by label:
+        ``StoredFit`` for a finished series, ``FitResult`` for a live one.
+
+        Raises
+        ------
+        IndexError
+            If ``k`` is out of range, or no fits are held (:meth:`from_table`).
+        """
+        if self.archive is not None:
+            if not 0 <= k < len(self.archive):
+                raise IndexError(f"spectrum {k} of {len(self.archive)}")
+            return self.archive.fits(k)
+        if not self._fits:
+            raise IndexError("no fits are held (results built from a table)")
+        return self._fits[int(self._sort()[k])]
+
+    def spec_type(self, k: int):
+        """
+        ``SpectrumType`` of the ``k``-th spectrum (input order) of a finished
+        series, from ``fits.npz``; ``None`` for a live series or an unknown
+        type.
+        """
+        from plumeIR.spectra.spectrum import SpectrumType
+        if self.archive is None:
+            return None
+        name = self.archive.spec_types[k]
+        return SpectrumType[name] if name in SpectrumType.__members__ else None
+
     def is_aerosol(self, species: str) -> bool:
         """Whether ``species`` is an aerosol (column in g m⁻², not molec cm⁻²)."""
         if species in self.targets:
@@ -601,6 +536,17 @@ class SeriesState:
     def _take(self, values: list[float], last: int | None) -> np.ndarray:
         arr = np.asarray(values, dtype=float)[self._sort()]
         return arr if last is None else arr[-last:]
+
+    @property
+    def spectrum_ids(self) -> list[str]:
+        """Ids of the received spectra, in input order."""
+        return [self._ids[i] for i in self._sort()]
+
+    @property
+    def positions(self) -> np.ndarray:
+        """Input index (``SpectrumFits.index``) of each received spectrum, in
+        input order."""
+        return np.asarray(self._order, dtype=int)[self._sort()]
 
     def times(self, last: int | None = None) -> np.ndarray:
         """
@@ -653,58 +599,6 @@ class SeriesState:
             err = molec_cm2_to_g_m2(err, species)
         return scd, err
 
-    @property
-    def color_by(self) -> str | None:
-        """
-        Colour of the ratio points: a quantity's name (``plumeIR.quantities``),
-        ``species`` (the y species' own colour), or ``None`` for one fixed
-        colour.  Set in any spelling, kept in the canonical one.  The sun
-        fraction of a series that is not solar is refused with a warning.
-
-        Raises
-        ------
-        QuantityError
-            On setting an unknown or ambiguous name.
-        """
-        return self._color_by
-
-    @color_by.setter
-    def color_by(self, choice: str | None) -> None:
-        if choice is not None and str(choice).lower() in ("visible", "sun_fraction") \
-                and not isinstance(self.geometry, SolarGeometry):
-            logger.warning("color_by : %s needs a solar series: ignored", choice)
-            choice = None
-        self._color_by = None if choice is None else self.quantities.canonical(choice)
-
-    @property
-    def spectrum_ids(self) -> list[str]:
-        """Ids of the received spectra, in input order."""
-        return [self._ids[i] for i in self._sort()]
-
-    def color_choices(self) -> list[str | None]:
-        """
-        Colours to step through: none, the usual ones with values
-        (``QuantityTable.color_choices``), and the current one.
-        """
-        out = [None, *self.quantities.color_choices(self.spectrum_ids)]
-        if self.color_by not in out:
-            out.insert(1, self.color_by)
-        return out
-
-    def point_colors(self) -> PointColors | None:
-        """
-        Colours of the received spectra in input order, the same for every
-        ratio; ``None`` when :attr:`color_by` is not a quantity, or no
-        spectrum has a value.
-        """
-        if self.color_by in (None, "species") or not self.n_received:
-            return None
-        q = self.quantities.resolve(self.color_by, self.spectrum_ids)
-        if self.kept is not None and q.name != "time":
-            # Hidden spectra do not set the scale.
-            q = replace(q, values=np.where(self.kept, q.values, np.nan))
-        return point_colors(q)
-
     def ratio_points(self, pair: tuple[str, str], last: int | None = None
                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -728,19 +622,6 @@ class SeriesState:
             return np.zeros(n)
         r = np.nan_to_num(self._take(rho, last), nan=0.0)
         return np.clip(r, -MAX_CORRELATION, MAX_CORRELATION)
-
-    def newest_point(self, pair: tuple[str, str]) -> tuple[float, float]:
-        """
-        The ratio's ``(x, y)`` for the spectrum that arrived last, or for the
-        selected one when inspecting (:meth:`select`).
-        """
-        if not self._order:
-            return np.nan, np.nan
-        i = self.selected
-        if i is None:
-            i = int(np.flatnonzero(self._sort() == len(self._order) - 1)[0])
-        x, y, _, _ = self.ratio_points(pair)
-        return float(x[i]), float(y[i])
 
     def background_column(self, species: str, mass: bool = False) -> float:
         """
@@ -778,25 +659,76 @@ class SeriesState:
         return (self.background_column(pair[1], mass),
                 self.background_column(pair[0], mass))
 
-    def ratio_fit(self, pair: tuple[str, str],
-                  last: int | None = None) -> RatioFit | None:
+    def ratio_fit(self, pair: tuple[str, str], last: int | None = None,
+                  regression: str | None = None,
+                  keep: np.ndarray | None = None) -> RatioFit | None:
         """
-        The regression of one ratio, over the latest ``last`` spectra or all.
+        The line of one ratio, over the latest ``last`` spectra or all.
 
-        Only the spectra the filter keeps.  Cached until the next spectrum
-        arrives.
+        Parameters
+        ----------
+        pair : (str, str)
+            ``(y, x)``.
+        last : int or None
+            Only the latest ``last`` spectra (in input order).
+        regression : str or None
+            One of ``RATIO_REGRESSIONS``; :attr:`regression` if ``None``.
+        keep : np.ndarray of bool or None
+            Which spectra to use, in input order (all received spectra);
+            every one if ``None``.
+
+        Cached until the next spectrum arrives.
         """
-        key = (tuple(pair), last, self.regression, self.filter_on)
+        regression = regression or self.regression
+        key = (tuple(pair), last, regression,
+               None if keep is None else np.asarray(keep, dtype=bool).tobytes())
         hit = self._fit_cache.get(key)
         if hit is not None and hit[0] == self.n_received:
             return hit[1]
         x, y, sx, sy = self.ratio_points(pair, last)
-        if self.kept is not None:
-            x = np.where(self.kept[-len(x):], x, np.nan)
-        fit = fit_ratio(x, y, sx, sy, self.regression, self.ratio_correlation(pair, last))
+        if keep is not None:
+            x = np.where(np.asarray(keep, dtype=bool)[-len(x):], x, np.nan)
+        fit = fit_ratio(x, y, sx, sy, regression, self.ratio_correlation(pair, last))
         self._fit_cache[key] = (self.n_received, fit)
         return fit
 
-    def final_ratios(self) -> dict[tuple[str, str], RatioFit | None]:
-        """Every configured ratio regressed over all spectra received."""
-        return {pair: self.ratio_fit(pair) for pair in self.ratios}
+    def final_ratios(self, regression: str | None = None
+                     ) -> dict[tuple[str, str], RatioFit | None]:
+        """Every tracked ratio's line over all spectra received (``summary.txt``)."""
+        return {pair: self.ratio_fit(pair, regression=regression) for pair in self.ratios}
+
+
+def load_results(results_dir: str | Path, *, require_fits: bool = True) -> SeriesResults:
+    """
+    Reopen a finished series from its results folder.
+
+    Nothing is refitted, no reference is built, and the files the config
+    names (data, profile, solar atlas) need not exist any more: a folder opens
+    on any machine.
+
+    Parameters
+    ----------
+    results_dir : str or Path
+        A folder written by :func:`plumeIR.run` or the command line.
+    require_fits : bool
+        ``False`` accepts a folder without ``fits.npz`` (written before
+        2026-11-12): columns and ratios are complete, no spectrum's fits are
+        held, and same-window error correlations are 0.
+
+    Returns
+    -------
+    SeriesResults
+        With :attr:`~SeriesResults.table`, :attr:`~SeriesResults.config`,
+        :attr:`~SeriesResults.archive` (every stored fit),
+        :attr:`~SeriesResults.summary` and :attr:`~SeriesResults.results_dir`.
+
+    Raises
+    ------
+    ResultsFolderError
+        If the folder is not a complete results folder, or its config no
+        longer builds with this version of plumeIR.
+    """
+    from plumeIR.series.folder import read_results_folder
+
+    return SeriesResults.from_stored(read_results_folder(results_dir,
+                                                         require_fits=require_fits))

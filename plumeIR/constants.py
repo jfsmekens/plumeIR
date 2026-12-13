@@ -1,13 +1,11 @@
 """
 Species registry, plot styling, spectral window presets, and unit notation
-for plumeIR v3.
+for plumeIR v3.  Colours are names and hex strings only: this module imports
+no plotting library (colour maps resolve in :mod:`plumeIR.plotting.style`).
 
 Adapted from rfmwrapper/constants.py (April 2025) with additions for the
 broader plumeIR species set and retrieval diagnostics.
 """
-
-from matplotlib import colormaps as cm
-import cmcrameri.cm as cmc
 
 from plumeIR import species as _species
 
@@ -203,7 +201,6 @@ MICRO_WINDOWS: dict[str, list] = {
 # =============================================================================
 
 _FALLBACK_COLOR: str = "#555555"
-_FALLBACK_CMAP = cmc.grayC_r
 
 PLOT_COLORS: dict[str, str] = {
     # Gas species
@@ -309,40 +306,37 @@ DARK_COLORS: dict[str, str] = {
 
 # =============================================================================
 # Per-species colormaps for 2D plots (e.g. time–wavenumber heatmaps)
+# Names only ("cmc." for cmcrameri, else Matplotlib's), so this module imports
+# no plotting library; plumeIR.plotting.style.gas_cmap resolves them.
 # =============================================================================
 
-PLOT_CMAPS: dict = {
-    "H2O":    cmc.nuuk_r,
-    "CO2":    cmc.bilbao_r,
-    "O3":     cmc.acton_r,
-    "SO2":    cmc.lajolla_r,
-    "CH4":    cmc.devon_r,
-    "CO":     cmc.tokyo_r,
-    "HCl":    cmc.davos_r,
-    "HF":     cmc.lipari_r,
-    "N2O":    cmc.hawaii_r,
-    "NH3":    cmc.bamako_r,
-    "H2S":    cmc.turku_r,
-    "H2SO4_aq": cm["Greens"],
-    "ASH":    cm["Greys"],
-    "WATER":  cmc.nuuk_r,
-    "ICE":    cmc.oslo_r,
-    "SOOT":   cm["Greys"],
-    "DUST":   cm["Oranges"],
-    "OC":     cm["YlOrBr"],
+PLOT_CMAPS: dict[str, str] = {
+    "H2O":    "cmc.nuuk_r",
+    "CO2":    "cmc.bilbao_r",
+    "O3":     "cmc.acton_r",
+    "SO2":    "cmc.lajolla_r",
+    "CH4":    "cmc.devon_r",
+    "CO":     "cmc.tokyo_r",
+    "HCl":    "cmc.davos_r",
+    "HF":     "cmc.lipari_r",
+    "N2O":    "cmc.hawaii_r",
+    "NH3":    "cmc.bamako_r",
+    "H2S":    "cmc.turku_r",
+    "H2SO4_aq": "Greens",
+    "ASH":    "Greys",
+    "WATER":  "cmc.nuuk_r",
+    "ICE":    "cmc.oslo_r",
+    "SOOT":   "Greys",
+    "DUST":   "Oranges",
+    "OC":     "YlOrBr",
     # Diverging map for covariance matrices
-    "cov":    cmc.vik,
+    "cov":    "cmc.vik",
     # Diagnostics
-    "R2":     cm["Greys"],
-    "RMSE":   cm["Greys"],
-    "temp":   cmc.hawaii_r,
-    "pres":   cmc.bamako_r,
+    "R2":     "Greys",
+    "RMSE":   "Greys",
+    "temp":   "cmc.hawaii_r",
+    "pres":   "cmc.bamako_r",
 }
-
-
-def gas_cmap(species: str):
-    """Per-species colormap, with a neutral fallback for unknown species."""
-    return PLOT_CMAPS.get(species, _FALLBACK_CMAP)
 
 
 def gas_color(species: str) -> str:

@@ -18,6 +18,7 @@ logged as warnings and otherwise ignored.
 from __future__ import annotations
 
 import logging
+from functools import partial
 from pathlib import Path
 
 from plumeIR.config.keys import (
@@ -170,7 +171,8 @@ def _check_window(errors: list[str], where: str, fw: object) -> None:
 
 
 def _check_section(errors: list[str], raw: dict, section: str, label: str,
-                   gtype: str | None, check_required: bool = True) -> None:
+                   gtype: str | None, check_required: bool = True,
+                   check_files: bool = True) -> None:
     """
     Run the catalogue checks over one section.
 
@@ -189,6 +191,8 @@ def _check_section(errors: list[str], raw: dict, section: str, label: str,
         checked, and only keys required in every geometry are required.
     check_required : bool
         Report required keys that are missing.
+    check_files : bool
+        Report files and folders that do not exist.
     """
     for name, val in raw.items():
         if name == "_label":
@@ -215,8 +219,8 @@ def _check_section(errors: list[str], raw: dict, section: str, label: str,
                 _e(errors, f"{where}: unknown {pattern.name_kind} '{part}'")
                 continue
         _check_value(errors, where, key, val, part)
-        if (key.must_exist and isinstance(val, (str, Path)) and not key.is_keyword(val)
-                and not Path(val).exists()):
+        if (check_files and key.must_exist and isinstance(val, (str, Path))
+                and not key.is_keyword(val) and not Path(val).exists()):
             _e(errors, f"{where}: {key.must_exist} not found: {val}")
     if not check_required:
         return
@@ -572,7 +576,7 @@ def _check_sounding(errors: list[str], geom: dict, gtype: str | None = None) -> 
                        "with a sounding; ignored", ", ".join(unused))
 
 
-def validate(raw: dict) -> None:
+def validate(raw: dict, *, check_files: bool = True) -> None:
     """
     Validate a parsed config dict.
 
@@ -580,6 +584,10 @@ def validate(raw: dict) -> None:
     ----------
     raw : dict
         Output of :func:`plumeIR.config.parser.read_config`.
+    check_files : bool
+        Check that the files and folders the config names exist.  ``False``
+        for a config reopened with its results, where nothing is recomputed
+        (``plumeIR.series.folder.read_results_folder``).
 
     Raises
     ------
@@ -587,12 +595,13 @@ def validate(raw: dict) -> None:
         All validation errors collected and reported together.
     """
     errors: list[str] = []
+    _check = partial(_check_section, check_files=check_files)
 
     # ------------------------------------------------------------------
     # *GEOMETRY type first: the other sections' checks depend on it
     # ------------------------------------------------------------------
     geom = raw.get("GEOMETRY", {})
-    _check_section(errors, {"type": geom.get("type")}, "GEOMETRY", "GEOMETRY", None)
+    _check(errors, {"type": geom.get("type")}, "GEOMETRY", "GEOMETRY", None)
     gtype = str(geom.get("type", "")).lower()
     known = gtype if gtype in GEOMETRIES else None
 
@@ -600,9 +609,9 @@ def validate(raw: dict) -> None:
     # Per-key checks from the catalogue
     # ------------------------------------------------------------------
     for section in ("DATA", "MODEL", "PREPROCESS", "RETRIEVAL", "PLOT"):
-        _check_section(errors, raw.get(section, {}), section, section, known)
+        _check(errors, raw.get(section, {}), section, section, known)
     if known is not None:
-        _check_section(errors, geom, "GEOMETRY", "GEOMETRY", known)
+        _check(errors, geom, "GEOMETRY", "GEOMETRY", known)
     _check_defaults(errors, raw.get("DEFAULTS", {}))
 
     # A fitted width with the fraction held at 0 has nothing to act on.
@@ -661,12 +670,12 @@ def validate(raw: dict) -> None:
 
     for fit in fits:
         label = fit.get("_label", "FIT?")
-        _check_section(errors, {"fit": fit.get("fit")}, "FIT", label, None,
+        _check(errors, {"fit": fit.get("fit")}, "FIT", label, None,
                        check_required=False)
         if fit.get("fit") is not True:
             continue
         active += 1
-        _check_section(errors, fit, "FIT", label, known)
+        _check(errors, fit, "FIT", label, known)
 
         # A gas in both roles is "dual" (experimental): an ambient
         # part {GAS}_atm and a plume part {GAS}, each with its own table.

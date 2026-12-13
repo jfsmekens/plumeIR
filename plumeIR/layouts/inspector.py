@@ -2,13 +2,13 @@
 The post-fit inspector: step through the fits, time series and
 ratios of a finished series without refitting.
 
-The layout is the command line's analysis canvas (``plotting/canvas.py``) in
-its whole-series form, driven by a :class:`~plumeIR.plotting.state.SeriesState`
-reopened from a results folder (:meth:`SeriesState.from_results_dir`, which reads
-``fits.npz``).  Moving to another spectrum is :meth:`SeriesState.select` followed
-by a redraw, so a GUI drives the same state with its own controls; this module
-only adds the command line's keyboard and mouse bindings (decided with the
-developer, 2026-11-12):
+The layout is the command line's analysis canvas (``layouts/canvas.py``) in
+its whole-series form, over a finished series' results reopened from its
+results folder (:func:`plumeIR.load_results`, which reads ``fits.npz``) and a
+:class:`~plumeIR.layouts.view_state.ViewState`.  Moving to another spectrum
+replaces the view (:meth:`ViewState.select`) and redraws, so a GUI drives the
+same pair with its own controls; this module only adds the command line's
+keyboard and mouse bindings (decided with the developer, 2026-11-12):
 
     ← / →            previous / next spectrum
     PgUp / PgDn      10 spectra back / forward
@@ -16,8 +16,8 @@ developer, 2026-11-12):
     click            on the time series: the spectrum nearest in time;
                      on a ratio panel: the nearest point (within a few pixels)
     c / C            next / previous colour of the ratio points
-                     (:meth:`SeriesState.color_choices`)
-    f                filter off / on (:meth:`SeriesState.set_filter`); the spectra
+                     (:meth:`ViewState.color_choices`)
+    f                filter off / on (:meth:`ViewState.with_filter`); the spectra
                      it hides are faint, and the keys and clicks pass over them
     r                next regression of the ratios
     i                print the selected spectrum's results
@@ -32,18 +32,19 @@ is active.  Like the canvas, the window is the only part that uses
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from plumeIR._style import ANNOTATION_SIZE, style_context
+from plumeIR.plotting.style import ANNOTATION_SIZE, style_context
 from plumeIR.config.objects import RATIO_REGRESSIONS, EmissionGeometry, SolarGeometry
 from plumeIR.exceptions import ConfigError, PlumeIRError
 from plumeIR.labels import plain
-from plumeIR.plotting.canvas import AnalysisCanvas, window_titles
-from plumeIR.plotting.panels import RatioPanel, TimeSeriesPanel
-from plumeIR.plotting.state import SeriesState, ratio_names, series_names
+from plumeIR.layouts.canvas import AnalysisCanvas, RatioPanel, TimeSeriesPanel
+from plumeIR.plotting.fit import window_titles
+from plumeIR.layouts.view_state import ViewState
+from plumeIR.series.results import SeriesResults, load_results, ratio_names, series_names
 from plumeIR.quantities import QuantityTable, split_pair
 from plumeIR.selection import Condition
 
@@ -119,24 +120,28 @@ class InspectOptions:
         except PlumeIRError as exc:
             raise ConfigError(f"{flag}: {exc}") from exc
 
-    def apply(self, state: SeriesState) -> None:
+    def apply(self, results: SeriesResults, view: ViewState) -> ViewState:
         """
-        Set them on a finished series' state.
+        Apply them to a finished series: the ratios are tracked by the
+        results (``SeriesResults.track_ratios``), the rest is the view
+        returned.
 
         Raises
         ------
         QuantityError, SelectionError
         """
         if self.color_by is not None:
-            state.color_by = None if self.color_by.lower() == "none" else self.color_by
+            view = view.with_color(results, None if self.color_by.lower() == "none"
+                                   else self.color_by)
         if self.ratios:
-            state.set_ratios(map(split_pair, self.ratios))
+            results.track_ratios(map(split_pair, self.ratios))
         if self.series:
-            state.set_series(self.series)
+            view = view.with_series(results, self.series)
         if self.regression is not None:
-            state.regression = self.regression
+            view = replace(view, regression=self.regression)
         if self.where or self.start is not None or self.stop is not None:
-            state.set_filter(self.where, self.start, self.stop)
+            view = view.with_filter(results, self.where, self.start, self.stop)
+        return view
 
 
 class Inspector:
@@ -145,10 +150,13 @@ class Inspector:
 
     Parameters
     ----------
-    state : SeriesState
-        From :meth:`SeriesState.from_results_dir` (it must hold the stored fits).
+    results : SeriesResults
+        A finished series' results holding its stored fits
+        (:func:`plumeIR.load_results`).
+    view : ViewState or None
+        What to show; :meth:`ViewState.for_finished` if ``None``.
     titles : dict or None
-        Fit-panel title per window; from ``state.window_configs`` if ``None``.
+        Fit-panel title per window; from ``results.window_configs`` if ``None``.
     label : str or None
         Corner label; the geometry's name if ``None``.
     interactive : bool
@@ -158,24 +166,26 @@ class Inspector:
     Raises
     ------
     ValueError
-        If the state holds no stored fits.
+        If the results hold no stored fits.
     """
 
-    def __init__(self, state: SeriesState, titles: dict | None = None,
-                 label: str | None = None, interactive: bool = True) -> None:
-        if not state.can_select:
-            raise ValueError("The inspector needs a SeriesState holding a series' "
-                             "stored fits: use SeriesState.from_results_dir")
-        self.state = state
+    def __init__(self, results: SeriesResults, view: ViewState | None = None,
+                 titles: dict | None = None, label: str | None = None,
+                 interactive: bool = True) -> None:
+        if results.archive is None:
+            raise ValueError("The inspector needs a series' stored fits: reopen it "
+                             "with plumeIR.load_results")
+        self.results = results
+        self.view = view if view is not None else ViewState.for_finished(results)
         self._choices: list = []
         if titles is None:
-            titles = window_titles(state.window_configs)
+            titles = window_titles(results.window_configs)
         if label is None:
-            label = geometry_label(state.geometry)
-        if state.selected is None:
-            state.select(0)
+            label = geometry_label(results.geometry)
+        if self.view.selected is None:
+            self.view = self.view.select(results, 0)
         self._leave_hidden()
-        self.canvas = AnalysisCanvas(state, titles, label=label,
+        self.canvas = AnalysisCanvas(results, self.view, titles, label=label,
                                      interactive=interactive, live=False)
         fig = self.canvas.fig
         with style_context():
@@ -190,23 +200,23 @@ class Inspector:
                 fig.canvas.mpl_disconnect(handler_id)
             fig.canvas.mpl_connect("key_press_event", self._on_key)
             fig.canvas.mpl_connect("button_press_event", self._on_click)
-        self.canvas.update(state)
+        self.canvas.update(results, self.view)
 
     @classmethod
     def from_results_dir(cls, results_dir: str | Path, interactive: bool = True,
                          options: InspectOptions = InspectOptions()) -> "Inspector":
         """
-        Reopen a results folder and inspect it (:meth:`SeriesState.from_results_dir`).
+        Reopen a results folder (:func:`plumeIR.load_results`) and inspect it.
 
         ``options`` replace the run's own ``*PLOT`` settings.
         """
-        state = SeriesState.from_results_dir(results_dir)
-        options.apply(state)
-        return cls(state, interactive=interactive)
+        results = load_results(results_dir)
+        view = options.apply(results, ViewState.for_finished(results))
+        return cls(results, view, interactive=interactive)
 
     @property
     def n_spectra(self) -> int:
-        return len(self.state.archive)
+        return len(self.results.archive)
 
     # ------------------------------------------------------------------
     # Moving
@@ -214,57 +224,59 @@ class Inspector:
 
     def show(self, k: int) -> int:
         """Select the ``k``-th spectrum (input order, clipped) and redraw."""
-        k = self.state.select(k)
-        self.canvas.update(self.state)
-        return k
+        self.view = self.view.select(self.results, k)
+        self.canvas.update(self.results, self.view)
+        return self.view.selected
 
     def step(self, delta: int) -> int:
         """Move the selection by ``delta`` of the spectra shown and redraw."""
         shown = self._shown()
-        k = int(np.searchsorted(shown, self.state.selected)) + delta
+        k = int(np.searchsorted(shown, self.view.selected)) + delta
         return self.show(int(shown[np.clip(k, 0, len(shown) - 1)]))
 
     def _shown(self) -> np.ndarray:
         """Indices of the spectra the filter keeps."""
-        kept = self.state.kept
+        kept = self.view.kept
         return np.arange(self.n_spectra) if kept is None else np.flatnonzero(kept)
 
     def _leave_hidden(self) -> None:
         """Select the nearest spectrum shown if the selected one is hidden."""
         shown = self._shown()
         if len(shown):
-            self.state.select(int(shown[np.argmin(np.abs(shown - self.state.selected))]))
+            k = int(shown[np.argmin(np.abs(shown - self.view.selected))])
+            self.view = self.view.select(self.results, k)
 
     def toggle_filter(self) -> bool:
         """Turn the filter off or on and redraw; returns whether it is on."""
-        if self.state.selection is None:
+        if self.view.selection is None:
             logger.info("No filter to turn on: give one with --where, e.g. "
                         "--where 'FIT0_R2>0.9', or --from and --to")
             return False
-        self.state.filter_on = not self.state.filter_on
+        self.view = self.view.toggle_filter()
         self._leave_hidden()
-        self.canvas.update(self.state)
-        return self.state.filter_on
+        self.canvas.update(self.results, self.view)
+        return self.view.filter_on
 
     def cycle_regression(self) -> str:
         """Regress the ratios by the next method and redraw; returns it."""
-        k = RATIO_REGRESSIONS.index(self.state.regression)
-        self.state.regression = RATIO_REGRESSIONS[(k + 1) % len(RATIO_REGRESSIONS)]
-        self.canvas.update(self.state)
-        return self.state.regression
+        k = RATIO_REGRESSIONS.index(self.view.regression)
+        self.view = replace(self.view, regression=RATIO_REGRESSIONS[(k + 1)
+                                                                   % len(RATIO_REGRESSIONS)])
+        self.canvas.update(self.results, self.view)
+        return self.view.regression
 
     def describe_selected(self) -> list[str]:
         """The selected spectrum's results, one line per quantity."""
-        sid = self.state.latest_id
-        found = self.state.quantities.catalogue([sid])
+        sid = self.view.spectrum_id(self.results)
+        found = self.results.quantities.catalogue([sid])
         width = max((len(q.name) for q in found), default=0)
-        lines = [f"Spectrum {self.state.selected + 1} of {self.n_spectra}: {sid}"]
+        lines = [f"Spectrum {self.view.selected + 1} of {self.n_spectra}: {sid}"]
         for q in found:
             err = ("" if q.errors is None or not np.isfinite(q.errors[0])
                    else f" ± {q.errors[0]:.2g}")
             lines.append(f"  {q.name:<{width}}  {q.values[0]:.5g}{err} {plain(q.unit)}".rstrip())
         lines += [f"  {w}: fit failed, so no parameters"
-                  for w, fr in self.state.latest_fits.items() if not fr.success]
+                  for w, fr in self.view.fits(self.results).items() if not fr.success]
         return lines
 
     def cycle_color(self, step: int = 1) -> str | None:
@@ -274,12 +286,12 @@ class Inspector:
         """
         # Kept once made, so that a colour given by name comes round again.
         choices = self._choices
-        if self.state.color_by not in choices:
-            choices = self._choices = self.state.color_choices()
-        k = choices.index(self.state.color_by)
-        self.state.color_by = choices[(k + step) % len(choices)]
-        self.canvas.update(self.state)
-        return self.state.color_by
+        if self.view.color_by not in choices:
+            choices = self._choices = self.view.color_choices(self.results)
+        k = choices.index(self.view.color_by)
+        self.view = self.view.with_color(self.results, choices[(k + step) % len(choices)])
+        self.canvas.update(self.results, self.view)
+        return self.view.color_by
 
     def _on_key(self, event) -> None:
         key = event.key
@@ -292,12 +304,12 @@ class Inspector:
         elif key == "f":
             self.toggle_filter()
         elif key == "r":
-            if self.state.ratios:
+            if self.results.ratios:
                 self.cycle_regression()
         elif key == "i":
             for line in self.describe_selected():
                 logger.info("%s", line)
-        elif key in ("c", "C") and self.state.ratios:
+        elif key in ("c", "C") and self.results.ratios:
             self.cycle_color(1 if key == "c" else -1)
         else:
             from matplotlib.backend_bases import key_press_handler
@@ -317,18 +329,18 @@ class Inspector:
             if panel.ax is not ax:
                 continue
             if isinstance(panel, TimeSeriesPanel):
-                times = self.state.times()
+                times = self.results.times()
                 if np.issubdtype(times.dtype, np.datetime64):
                     import matplotlib.dates as mdates
                     x = np.datetime64(mdates.num2date(x).replace(tzinfo=None), "ns")
-                return self.state.nearest(x)
+                return self.view.nearest(self.results, x)
             if isinstance(panel, RatioPanel):
-                px, py, _, _ = self.state.ratio_points(panel.pair)
+                px, py, _, _ = self.results.ratio_points(panel.pair)
                 pts = ax.transData.transform(np.column_stack([px, py]))
                 click = ax.transData.transform([[x, y]])[0]
                 d = np.hypot(*(pts - click).T)
-                if self.state.kept is not None:
-                    d = np.where(self.state.kept, d, np.nan)
+                if self.view.kept is not None:
+                    d = np.where(self.view.kept, d, np.nan)
                 if not np.any(np.isfinite(d)):
                     return None
                 k = int(np.nanargmin(d))

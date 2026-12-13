@@ -569,7 +569,7 @@ rh         : 65
 | Key | Use |
 |---|---|
 | `ratios` | pairs `y:x`; both must be targets of active windows (they may be in different windows) |
-| `regression` | `siegel` (robust, default), `theil` (robust), or `odr` (York et al. 2004, weighted by both columns' errors; the slope's error is scaled by the scatter) |
+| `regression` | `odr` (default: orthogonal distance regression, weighted by both columns' errors, solved by York et al. 2004; the slope's error is scaled by the scatter), `siegel` or `theil` (robust, unweighted) |
 | `color_by` | colour of the points on the ratio plots: a target by name (`N2O`, `plume_temp`), any window's parameter or fit quality (`FIT3_atm_temp`, `FIT1_R2`), `time`, `sun_fraction` (solar), `tracer` (layer: the path from `*PATH`; solar: XN2O), `plume` (the SO2 column, else that of the first target) or `species` (the y species' own colour). One colour when left out; `--color-by` on the command line overrides it. [USAGE.md](USAGE.md#names-of-quantities) lists every name |
 | `scroll` | how many of the latest spectra are highlighted and regressed during a live run |
 | `rh` | relative humidity at collection [%], to draw the ambient H2O point on H2O ratio panels (layer) |

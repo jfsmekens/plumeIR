@@ -1,19 +1,19 @@
 """
-The standard figures of the composition analysis, drawn with
-``plotting/analysis.py`` into ``matplotlib.figure.Figure`` and saved.
+The moving-ratio figures of a composition analysis, drawn with
+``plotting/analysis.py``: :func:`ratio_figures` returns them by file name
+(``plotting/figure_sets.py`` writes any set).
 """
 
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 import pandas as pd
 from matplotlib.figure import Figure
 
-from plumeIR._style import (
+from plumeIR.plotting.style import (
     ANNOTATION_SIZE, LINESTYLES, MARKERS, discrete_colors, style_context,
 )
 from plumeIR.analysis.data import is_mass_only
@@ -24,8 +24,8 @@ from plumeIR.constants import gas_color
 from plumeIR.exceptions import PlumeIRError
 from plumeIR.labels import pretty
 from plumeIR.plotting.analysis import (
-    MAX_LEGEND_ENTRIES, draw_moving_ratio, draw_series_ratios, draw_window_quality,
-    draw_window_scatter, limit_series_axis, limit_to_constrained, ratio_label, well_constrained,
+    MAX_LEGEND_ENTRIES, plot_moving_ratio, plot_series_ratios, plot_window_quality,
+    plot_window_scatter, limit_series_axis, limit_to_constrained, ratio_label, well_constrained,
     width_label,
 )
 from plumeIR.plotting.coloring import NEUTRAL, PointColors, add_colorbar, point_colors
@@ -90,9 +90,8 @@ def _colors(comp: "CompositionTable", color_by: str | None,
     return colors, False
 
 
-def save_analysis_figures(
+def ratio_figures(
     comp: "CompositionTable",
-    out_dir: Path,
     *,
     pairs: Sequence[tuple[str, str]] | None = None,
     reference: str | None = None,
@@ -105,9 +104,9 @@ def save_analysis_figures(
     pooled_width: float | None = None,
     color_by: str | None = None,
     quantities: QuantityTable | None = None,
-) -> list[Path]:
+) -> dict[str, Figure]:
     """
-    Write the composition-analysis figures.
+    The moving-ratio figures of a composition table.
 
     Moving-window curves are drawn **per series**, each on its own time axis;
     series are compared through ``analysis_series.png`` (each series' line with
@@ -118,8 +117,6 @@ def save_analysis_figures(
     Parameters
     ----------
     comp : CompositionTable
-    out_dir : Path
-        Created if missing.
     pairs : sequence of (y, x) or None
         Ratios to draw; every gas against ``reference`` when ``None``.
     reference : str or None
@@ -135,8 +132,9 @@ def save_analysis_figures(
         Of the window slopes, for the spread.
     pooled_width : float or None
         Window of :func:`~plumeIR.analysis.ratios.pooled_ratio`, in
-        ``unit``; the first width when ``None``.  Drawn as a dash-dot line in
-        the per-series figures and as open diamonds in ``analysis_series.png``.
+        ``unit``, drawn as a dash-dot line in the per-series figures and as
+        open diamonds in ``analysis_series.png``, with its jackknife error;
+        none when ``None`` (the analysis's default since 2026-12-12).
     color_by : str or None
         Colour of the window scatter's points: a quantity's name
         (``plumeIR.quantities``), ``species`` or ``none``.
@@ -145,7 +143,8 @@ def save_analysis_figures(
 
     Returns
     -------
-    list of Path
+    dict of str to Figure
+        By file name (:func:`~plumeIR.plotting.figure_sets.save_figures`).
         Per pair and series ``analysis_ratio_<y>_<x>[_runNN].png`` (the ratio
         against time; the suffix numbers series in time order
         when there are several) and
@@ -157,11 +156,8 @@ def save_analysis_figures(
     """
     if not widths:
         raise PlumeIRError("widths must hold at least one window width")
-    pooled_width = widths[0] if pooled_width is None else pooled_width
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     pairs = default_pairs(comp, reference) if pairs is None else list(pairs)
-    written: list[Path] = []
+    figures: dict[str, Figure] = {}
     colors = discrete_colors(len(widths))
     labels = list(pd.unique(comp.series))
     by = "series" if len(labels) >= 2 else ("segment" if len(np.unique(comp.segment)) >= 2 else None)
@@ -169,14 +165,13 @@ def save_analysis_figures(
     by_value, by_species = _colors(comp, color_by, quantities)
 
     def save(fig: Figure, name: str) -> None:
-        written.append(out_dir / name)
-        written[-1].parent.mkdir(exist_ok=True)
-        fig.savefig(written[-1])
+        figures[name] = fig
 
     with style_context():
         for y, x in pairs:
             per_series = series_ratios(comp, y, x, excess=excess)
-            pool = pooled_ratio(comp, y, x, pooled_width, unit=unit, excess=excess)
+            pool = (None if pooled_width is None else
+                    pooled_ratio(comp, y, x, pooled_width, unit=unit, excess=excess))
             mrs = [moving_ratio(comp, y, x, w, unit=unit, placement=placement, excess=excess)
                    for w in widths]
             first_mr[(y, x)] = mrs[0]
@@ -192,17 +187,17 @@ def save_analysis_figures(
                     sub = mr.select(mask)
                     style = dict(time=time, t0=t0, color=colors[i],
                                  linestyle=LINESTYLES[i % len(LINESTYLES)])
-                    draw_moving_ratio(ax, sub, bar_row=i, **style)
-                    draw_window_quality(quality[0], sub, "mswd", **style)
-                    draw_window_quality(quality[1], sub, "x_span_snr", **style)
+                    plot_moving_ratio(sub, bar_row=i, legend=False, **style, ax=ax)
+                    plot_window_quality(sub, "mswd", **style, ax=quality[0])
+                    plot_window_quality(sub, "x_span_snr", **style, ax=quality[1])
                 if np.isfinite(ref.slope):
                     ax.axhline(ref.slope, color="0.35", ls=":", lw=1.2, zorder=1,
                                label=f"series {ref.slope:.4g} ± "
                                           f"{quoted_error(per_series.loc[[name]])[0]:.2g}")
-                pr = pool.loc[name]
+                pr = None if pool is None else pool.loc[name]
                 limit_to_constrained(ax, [mr.select(mask) for mr in mrs],
-                                     (ref.slope, pr.slope))
-                if np.isfinite(pr.slope):
+                                     (ref.slope,) if pr is None else (ref.slope, pr.slope))
+                if pr is not None and np.isfinite(pr.slope):
                     ax.axhline(pr.slope, color="0.35", ls="-.", lw=1.0, zorder=1,
                                label=f"pooled ({width_label(pooled_width, unit)}) "
                                           f"{pr.slope:.4g} ± "
@@ -228,7 +223,7 @@ def save_analysis_figures(
                 # Neutral window points under the ringed, coloured ones.
                 base = (NEUTRAL if by_value is not None else
                         gas_color(y) if by_species else colors[0])
-                draw_window_scatter(ax, comp, mrs[0], at, color=base, colors=by_value)
+                plot_window_scatter(comp, mrs[0], at, color=base, colors=by_value, ax=ax)
                 if by_value is not None:
                     add_colorbar(fig, ax, by_value.norm, by_value.label, by_value.is_time,
                                  extend=by_value.extend)
@@ -246,15 +241,17 @@ def save_analysis_figures(
                 mr = first_mr[(y, x)]
                 line = series_ratios(comp, y, x, by=by, excess=excess)
                 spread = window_spread(mr, by=by, quantiles=quantiles)
-                pooled = pooled_ratio(comp, y, x, pooled_width, unit=unit, by=by, excess=excess)
-                draw_series_ratios(ax, line, time=time,
-                                color=pc[i], marker=MARKERS[i % len(MARKERS)],
-                                label=f"{by} line ±1σ",
-                                spread=spread,
-                                spread_label=(f"{width_label(mr.width, mr.unit)} windows: "
-                                              f"median, {lo:.0%}-{hi:.0%}"),
-                                pooled=pooled,
-                                pooled_label=f"pooled ({width_label(pooled_width, unit)}) ±1σ")
+                pooled = (None if pooled_width is None else
+                          pooled_ratio(comp, y, x, pooled_width, unit=unit, by=by, excess=excess))
+                plot_series_ratios(line, ax=ax, time=time,
+                                   color=pc[i], marker=MARKERS[i % len(MARKERS)],
+                                   label=f"{by} line ±1σ",
+                                   spread=spread,
+                                   spread_label=(f"{width_label(mr.width, mr.unit)} windows: "
+                                                 f"median, {lo:.0%}-{hi:.0%}"),
+                                   pooled=pooled,
+                                   pooled_label=(None if pooled_width is None else
+                                                 f"pooled ({width_label(pooled_width, unit)}) ±1σ"))
                 limit_series_axis(ax, line, spread, window_spread(
                     well_constrained(mr), by=by, quantiles=quantiles), pooled)
                 ax.set_ylabel(ratio_label(y, x, excess,
@@ -265,5 +262,4 @@ def save_analysis_figures(
                            ncol=3, fontsize=ANNOTATION_SIZE + 1)
             fig.suptitle(f"Ratio per {by}")
             save(fig, "analysis_series.png")
-    logger.info("analysis figures: %d written to %s", len(written), out_dir)
-    return written
+    return figures

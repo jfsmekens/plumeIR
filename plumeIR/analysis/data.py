@@ -63,6 +63,8 @@ from plumeIR.retrieval.results import (
     COL_PARAM, COL_R2, COL_SCD, COL_SCD_ERR, COL_SPECIES, COL_SPECTRUM, COL_SUCCESS,
     COL_TARGET, COL_WINDOW,
 )
+from plumeIR.quantities import spectrum_times
+from plumeIR.segments import segments_of
 from plumeIR.standards import BACKGROUND_VMR
 from plumeIR.units import molec_cm2_to_g_m2, rh_to_vmr, vmr_to_scd
 
@@ -74,16 +76,12 @@ BACKGROUND_STRATEGIES: tuple[str, ...] = ("none", "zero", "ambient", "fitted", "
 #: Quantile and the fewest valid points per segment for ``quantile``.
 BACKGROUND_QUANTILE, QUANTILE_MIN_POINTS = 0.05, 20
 
-#: A time step longer than this many times the median step starts a new
-#: acquisition segment (unless ``gap`` is given).
-GAP_FACTOR = 10.0
-
 #: Suffix of a fitted background in :attr:`CompositionTable.correlation`
 #: keys: ``"CO2" + BACKGROUND_KEY`` is CO2's background (strategy
 #: ``fitted``, the parameter ``CO2_atm``).
 BACKGROUND_KEY = "|background"
 
-#: An error correlation is clipped to ±this: York's line needs |ρ| < 1, and a
+#: An error correlation is clipped to ±this: the ODR line needs |ρ| < 1, and a
 #: fit covariance can put two parameters at ±1 to round-off.
 MAX_CORRELATION = 0.999
 
@@ -393,15 +391,6 @@ class CompositionTable:
             correlation=correlation)
 
 
-def time_segments(time: pd.DatetimeIndex, gap: float | None) -> np.ndarray:
-    """Segment number per spectrum: a new segment after each gap [s]."""
-    if len(time) < 2 or time.isna().any():
-        return np.zeros(len(time), dtype=int)
-    dt = np.diff(time.to_numpy()).astype("timedelta64[ns]").astype(float) / 1e9
-    limit = gap if gap is not None else GAP_FACTOR * float(np.median(dt))
-    return np.concatenate([[0], np.cumsum(dt > limit)]).astype(int)
-
-
 def composition_table(
     results,
     config: dict,
@@ -411,6 +400,7 @@ def composition_table(
     min_r2: float | None = None,
     gap: float | None = None,
     fits=None,
+    acquired: list[str] | None = None,
 ) -> CompositionTable:
     """
     Build a :class:`CompositionTable` from the results of one series.
@@ -431,14 +421,18 @@ def composition_table(
         Spectra whose target window fitted below this R² are invalid for that
         gas.
     gap : float or None
-        Seconds between spectra that start a new segment; ``None`` uses
-        ``GAP_FACTOR`` × the median step.
+        Seconds between spectra that start a new segment; ``None`` finds the
+        pauses by :func:`plumeIR.segments.acquisition_pauses`.
     fits : FitArchive or None
         The stored fits (``load_results(...).fits``), for the error
         correlation of species fitted in one window.  Without it, or for a
         results folder stored without covariances (``fits.npz`` format 1), every error
         is treated as independent, with a warning where two targets share a
         window.
+    acquired : list of str or None
+        Every spectrum the series acquired, including those skipped before
+        fitting (``load_results(...).acquired_ids``), so that a skipped
+        stretch is not read as a pause; the results' spectra if ``None``.
 
     Returns
     -------
@@ -496,7 +490,7 @@ def composition_table(
             ok &= np.nan_to_num(per_spectrum(rows, COL_R2).astype(float), nan=-np.inf) >= min_r2
         raw[g], err[g], valid[g] = v, e, ok
 
-    segment = time_segments(time, gap)
+    segment = segments_of(ids, acquired, spectrum_times, gap=gap)
     bkg, bkg_err, strategy = {}, {}, {}
     for g in gases:
         s = (background or {}).get(g) or default_strategy(g, geometry, dual, bg_vmr, rh,

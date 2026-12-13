@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plumeIR"
-version = "3.0.0rc7"
+version = "3.0.0rc8"
 description = "Retrieval of volcanic and atmospheric gases and aerosols from open-path FTIR spectra"
 readme = "README.md"
 license = { text = "MIT" }
@@ -55,7 +55,7 @@ bruker = ["brukeropusreader>=1.0"]  # Bruker OPUS files (lazy-imported in spectr
 test = ["pytest>=7.0"]
 
 [project.scripts]
-plumeIR = "plumeIR.__main__:main"
+plumeIR = "plumeIR.cli.main:main"
 
 [project.urls]
 Repository = "https://github.com/jfsmekens/plumeIR"

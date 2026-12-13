@@ -9,7 +9,7 @@ registration correlated with, and the bands involved.  Smooth arrays live on
 a coarse grid (``products.COARSE_STEP``, 2 cm⁻¹), so the file stays a few
 tens of MB for a 418-spectrum layer series.
 
-Written by the results folder (:mod:`plumeIR.output`), read by
+Written by the results folder (:mod:`plumeIR.series.folder`), read by
 :func:`read_preprocess_archive` for the plots (:mod:`plumeIR.plotting.preprocess`)
 and a GUI.
 """

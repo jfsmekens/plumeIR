@@ -212,7 +212,7 @@ class EmissionGeometry:
         Adjust ``atm_path`` to the day: a sounding file, ``'auto'`` (download
         the nearest) or ``'surface'`` (``obs_temp``, ``obs_rh``,
         ``obs_pres``); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path`` as
-        it is.  Applied by :func:`plumeIR.pipeline.prepare_run`, which
+        it is.  Applied by :func:`plumeIR.series.prepare.prepare_run`, which
         replaces ``atm_path`` with the profile built.
     sounding_max_km, sounding_max_hours : float
         ``sounding : auto``: farthest station [km] and launch [h] accepted.
@@ -401,7 +401,7 @@ class SolarGeometry:
         Adjust ``atm_path`` to the day: a sounding file, ``'auto'`` (download
         the nearest) or ``'surface'`` (``obs_temp``, ``obs_rh``,
         ``obs_pres``); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path`` as
-        it is.  Applied by :func:`plumeIR.pipeline.prepare_run`, which
+        it is.  Applied by :func:`plumeIR.series.prepare.prepare_run`, which
         replaces ``atm_path`` with the profile built.
     sounding_max_km, sounding_max_hours : float
         ``sounding : auto``: farthest station [km] and launch [h] accepted.
@@ -476,7 +476,7 @@ class Retrieval:
         Fit the instrument FOV as a free parameter.
     stage_fov : bool
         With ``fit_fov``, fit in two stages: ``fov`` held at its start, then
-        everything free from that solution (``retrieval.run._fit_spectrum``).
+        everything free from that solution (``retrieval.run.fit_windows``).
     fov : float
         A priori FOV [rad].
     fit_broad_frac, broad_frac, fit_broad_width, broad_width
@@ -701,7 +701,7 @@ class PlotConfig:
     """
     Ratio and display settings (``*PLOT`` section, optional).
 
-    The ratios are computed by the run state (``plumeIR.plotting.state``)
+    The ratios are computed by the series results (``plumeIR.series.results.SeriesResults``)
     whether or not anything is drawn, and their final slopes are logged.
 
     Parameters

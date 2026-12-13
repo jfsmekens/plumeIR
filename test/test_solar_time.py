@@ -256,7 +256,7 @@ class TestVisibleRanges:
 
     def test_only_the_ranges_the_windows_use(self):
         """A MIR run carries no NIR fraction, in the spectra or the table."""
-        from plumeIR.output import observation_table
+        from plumeIR.series.folder import observation_table
         sp = [_wide(1.0, 1.0, k) for k in range(20)]
         out = observe_sun(sp, _geometry(**SITE), [_window()])     # a MIR window
         assert np.isfinite(out[0].sun.sun_fraction_mir)
@@ -422,7 +422,7 @@ class TestFullSun:
             measure_sun_fraction([_spectrum(None)], [_window()], full_sun="trailing")
 
     def test_partial_sun_flagged(self, caplog):
-        from plumeIR.output import observation_table
+        from plumeIR.series.folder import observation_table
         sp = self._series([1.0] * 18 + [0.95, 0.6])
         with caplog.at_level(logging.WARNING, logger="plumeIR.preprocess.sun"):
             out = observe_sun(sp, _geometry(**SITE), [_window()])

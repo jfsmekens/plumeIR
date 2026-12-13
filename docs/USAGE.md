@@ -1,7 +1,7 @@
 # Using plumeIR
 
-How to run plumeIR from the command line, what it writes, and how to analyse
-the results. Installation and a first run are in the [README](../README.md);
+How to run plumeIR from the command line or from Python, what it writes, and
+how to analyse the results. Installation and a first run are in the [README](../README.md);
 writing a config is in the [config guide](CONFIG_GUIDE.md).
 
 A *run* is one execution of plumeIR; the spectra it processes are a *series*;
@@ -16,6 +16,7 @@ what it writes is a *results folder*.
 - [Output](#output)
 - [Errors and ratios](#errors-and-ratios)
 - [Composition analysis](#composition-analysis)
+- [From Python](#from-python)
 - [Solar occultation](#solar-occultation)
 
 ## The command line
@@ -27,7 +28,7 @@ plumeIR CONFIG [--parallel [--workers N]] [--output-dir DIR] [--recompute]
                [--color-by NAME] [inspector options]
 plumeIR RESULTS_FOLDER [--analyse [--view]] [--inspect [inspector options]] [--color-by NAME]
 plumeIR analyse RESULTS_FOLDER [RESULTS_FOLDER ...] [options]
-plumeIR plot RESULTS_FOLDER {list,ratio,series,canvas} [options]
+plumeIR plot RESULTS_FOLDER {list,ratio,series,fit,canvas} [options]
 plumeIR sun CONFIG [--csv FILE]
 plumeIR sounding --lat LAT --lon LON --time TIME [options]
 ```
@@ -68,7 +69,7 @@ time: its fits, and where it lies in the time series and on the ratio plots.
 | click | on the time series or a ratio plot: that spectrum |
 | `c` / `C` | next / previous colour of the ratio points |
 | `f` | the filter (`--where`, `--from`, `--to`) off and on |
-| `r` | next regression: Siegel, Theil-Sen, York (ODR) |
+| `r` | next regression: ODR, Siegel, Theil-Sen |
 | `i` | print the spectrum's results to the terminal |
 
 These options choose what it shows; they also work with `--plot`, whose window
@@ -78,7 +79,7 @@ becomes the inspector when the run ends.
 |---|---|
 | `--ratios Y:X ...` | ratio plots, of any two [quantities](#names-of-quantities), instead of the config's |
 | `--series NAME ...` | quantities of the time series, instead of the targets |
-| `--regression {york,siegel,theil}` | line of the ratio plots, instead of the config's |
+| `--regression {odr,siegel,theil}` | line of the ratio plots, instead of the config's |
 | `--where COND`, `--from TIME`, `--to TIME` | a filter, as in [`plumeIR plot`](#plots-of-a-finished-series): other spectra are drawn faint, left out of the lines and stepped over |
 
 ```bash
@@ -116,19 +117,23 @@ plumeIR plot RESULTS_FOLDER list
 plumeIR plot RESULTS_FOLDER ratio HCl:SO2 --color-by FIT0_R2
 plumeIR plot RESULTS_FOLDER ratio FIT1_fov:FIT1_shift
 plumeIR plot RESULTS_FOLDER series SO2 plume_temp fov --where "FIT0_R2>0.9"
+plumeIR plot RESULTS_FOLDER fit FIT1 --spectrum 10:32
 plumeIR plot RESULTS_FOLDER canvas
 ```
 
 `list` prints the names and the range of each; `ratio` draws one scatter plot per
 pair `Y:X`; `series` stacks panels against time, one per name (without names: the
 targets, R² and, for solar, the sun fraction), a name that several windows have in
-one panel; `canvas` writes the figures of `--save-plots`.
+one panel; `fit` draws one spectrum's fit in each window, or in the windows
+named (`--spectrum`: its number, 1 the first and -1 the last, the default; its id;
+or a time, which picks the nearest spectrum); `canvas` writes the figures of
+`--save-plots`.
 
 | Option | Effect | For |
 |---|---|---|
 | `--color-by NAME` | colour the points | all but `list` |
 | `--output-dir DIR` | where to write | all but `list` |
-| `--regression {york,siegel,theil,none}` | the line; `ratio`: York between two species, otherwise none; `canvas`: that of the config | `ratio`, `canvas` |
+| `--regression {odr,siegel,theil,none}` | the line; `ratio`: ODR between two species, otherwise none; `canvas`: that of the config | `ratio`, `canvas` |
 | `--where COND` | only spectra that meet a condition, `NAME<VALUE` with `<`, `<=`, `>` or `>=`, in quotes; repeat it to require several | all but `list` |
 | `--from TIME`, `--to TIME` | a time range on the instrument clock, `HH:MM` or `YYYY-MM-DDTHH:MM` | all but `list` |
 | `--errors`, `--no-errors` | 1σ fit errors (default: on `series` only) | `ratio`, `series` |
@@ -137,8 +142,9 @@ one panel; `canvas` writes the figures of `--save-plots`.
 | `--format {png,pdf,svg}`, `--csv` | figure format; also write the points | `ratio`, `series` |
 | `--overlay`, `--utc` | one panel (same units); UTC time axis | `series` |
 
-The line is a quick look. The ratios to quote, with their backgrounds and
-errors, come from [`plumeIR analyse`](#composition-analysis).
+The line is the ODR line through every spectrum shown, the same series line
+`plumeIR analyse` reports. Whether the ratio changes along the series comes
+from [`plumeIR analyse`](#composition-analysis).
 
 ## Output
 
@@ -161,7 +167,7 @@ Each run writes one results folder, `<output-dir>/<config name>_<YYYYmmdd-HHMMSS
 
 **Reported errors are fit errors only.** A column's error comes from the fit covariance, so it assumes the forward model is exact and the residual is white noise. It contains nothing from fixed parameters (temperatures, path length, atmosphere profile), line-list intensities or calibration, and spectrally structured residuals make it too small. Treat it as a lower bound. On the layer validation data, the HCl/SO2 points scatter about 5 times more than their errors predict (MSWD 25).
 
-A gas ratio regression (`*PLOT regression`) is Siegel (default), Theil-Sen, or `odr`. `odr` is weighted orthogonal-distance regression solved by York et al. (2004), *Am. J. Phys.* **72**, 367, weighted by both columns' fit errors. Its quoted error is scaled up by √MSWD when the points scatter more than those errors allow; the MSWD is in `summary.txt`.
+A gas ratio regression (`*PLOT regression`) is `odr` (the default), `siegel` or `theil`. **ODR** is orthogonal distance regression, weighted by both columns' fit errors (and their correlation, for two species fitted in one window). plumeIR solves it, for a straight line, by the method of York et al. (2004), *Am. J. Phys.* **72**, 367, which minimises the same objective as ODRPACK and adds closed-form errors and the MSWD; the literature often calls this a "York regression". plumeIR calls it ODR throughout, in the analysis too. Its quoted error is scaled up by √MSWD when the points scatter more than those errors allow; the MSWD is in `summary.txt`. `siegel` (Siegel repeated medians) and `theil` (Theil-Sen) are robust to outliers and ignore the errors.
 
 ## Composition analysis
 
@@ -174,8 +180,8 @@ the series.
 plumeIR analyse RESULTS_FOLDER [RESULTS_FOLDER ...] [--output-dir DIR] [--width W]
                 [--spectra] [--reference GAS] [--gases GAS ...]
                 [--exclude SPECIES ...] [--min-r2 R2]
-                [--no-jackknife] [--independent-errors] [--no-plots] [--view]
-                [--min-visible F] [--plume-sigma K] [--background-degree D]
+                [--pooled] [--independent-errors] [--no-plots]
+                [--view] [--min-visible F] [--plume-sigma K] [--background-degree D]
                 [--xgas-color-by NAME]
                 [--ratio-color-by NAME]
 ```
@@ -186,13 +192,13 @@ analysis with the defaults below and writes the same files.
 | Option | Effect |
 |---|---|
 | `--output-dir DIR` | where to write; default `RESULTS_FOLDER/analysis/` for one folder, required for several |
-| `--width W` | window width in minutes (default 2): the moving ratios and composition, and the pooled ratio's per-window backgrounds |
+| `--width W` | window width in minutes (default 2): the windows of the change test and of the moving ratios and composition, and, with `--pooled`, the background windows of the pooled ratio |
 | `--spectra` | `--width` counts spectra instead of minutes |
 | `--reference GAS` | gas the ratios are quoted against (default SO2, else the first target) |
 | `--gases GAS ...` | species to analyse (default every target of the series; solar: but N2O fitted as an ambient gas, which measures the light path and not the plume) |
 | `--exclude SPECIES ...` | species to leave out, e.g. an aerosol that is fitted but is not part of the plume. Never decided from the data: a species that falls as the reference gas rises can still be an emission |
 | `--min-r2 R2` | leave out spectra whose window fitted below this R² |
-| `--no-jackknife` | skip the jackknife errors (faster) |
+| `--pooled` | also the pooled ratio and all-gas fit (a background per window) and block-jackknife errors, beside the series line. See below for when they apply |
 | `--independent-errors` | ignore the error correlation of species fitted in the same window |
 | `--no-plots` | write the tables only |
 | `--view` | open the overview page in a window: ←/→ step through the windows spectrum by spectrum, PgUp/PgDn by a window width, Home/End go to the ends, a click on a time panel selects that time, `w` returns to the whole series. One results folder; also `plumeIR RESULTS_FOLDER --analyse --view` |
@@ -207,27 +213,50 @@ Their series may cover the same spectra, for example one dataset under two confi
 
 | File | Content |
 |---|---|
-| `analysis.txt` | settings and versions; per series, each ratio three ways (the series' regression line, the pooled ratio and the all-species fit), the 5-95% range of the window ratios, the molar and mass fractions, and the number of independent sources the data supports. Also printed |
-| `ratios.csv` | per series and species: those numbers with their errors and MSWD |
+| `analysis.txt` | settings and versions; per series, each ratio (the series line and the all-gas fit) with the 5-95% range of the window ratios, whether it changes along the series, the molar and mass fractions, and the number of independent sources the data supports. Also printed |
+| `ratios.csv` | per series and species: those numbers with their errors and MSWD, and the change test's statistics |
 | `moving_composition.csv` | per spectrum: the ratios and fractions of its window, with errors |
 | `xgas.csv`, `xgas_timeseries.png` | solar (experimental): Xgas of each ambient gas, per spectrum |
-| `rank.csv` | per series and number of sources: χ², degrees of freedom, and what noise alone would give |
-| `overview.png` | one page per series: the ratios to quote, each ratio against time and against the reference gas, and the composition |
+| `rank.csv` | per series and number of gas sources: χ², degrees of freedom, and what noise alone would give (none with a single gas) |
+| `overview.png` | one page per series: the ratios and whether they change, each ratio against time and against the reference gas, and the composition |
 | `diagnostics/` | figures of whether the model holds: the source count, and each window's scatter and range of plume |
 | `composition*.png`, `analysis_ratio_*.png`, `analysis_window_*.png` | the fractions (donut and stacked against time), and each ratio's regression and moving windows; with several series, `composition_series.png` and `ratios_series.png` compare them |
 
 How to read it:
 
-- **Quote the pooled ratio.** It fits one slope through the whole series with a
-  separate background in each window. The single regression line through the
-  series is biased when the background drifts with the plume (2-5% high on the
-  layer validation series).
-- **Errors are block-jackknife errors** (one block per window), which include
-  slow variation along the series. They are 1.4-1.9 times York's errors on the
-  layer validation series.
+- **The ratio is the series line**: one ODR line through every spectrum, its
+  error scaled by √MSWD when the points scatter more than their errors allow.
+  That error assumes one ratio over the series.
+- **Whether the ratio changes** is reported beside it. The series is cut into
+  consecutive windows of `--width`, and an ODR line is fitted in each. The
+  window slopes are compared with the series line, each weighted by its own
+  scatter (χ²/dof and its p-value), and ranked against time and against the
+  plume level, the window's mean reference column (Spearman ρ and p). The
+  reading is one of: consistent with one ratio; varies, without a trend;
+  changes with time, with plume level, or both (at p < 0.05). With fewer than
+  five windows it says so. Where a ratio changes, the series line is an
+  average over the series and its error does not cover the change. Time and
+  plume level often rise together within a series, and the test cannot
+  separate them.
+- **The all-gas fit** fits every gas at once as one mixture over a
+  background per series, as the series line does for two gases. For two
+  gases it is the series line. Its errors come from the fit itself, each
+  gas's scaled by how far that gas scatters beyond its errors, and they
+  carry over to the molar and mass fractions. Aerosols are not part of it:
+  they condense in the plume from plume and ambient water, so they take in
+  water from outside the gas mixture. Each aerosol's ratio is its own
+  series line against the reference gas, and its mass fraction follows
+  from that.
+- **The pooled ratio is an option** (`--pooled`). It fits one slope with a
+  separate background in each window, so it removes a background that drifts
+  slowly with the plume, and it comes with block-jackknife errors (one block
+  per window, at least five). The all-gas fit is repeated the same way. It also removes a ratio that changes between
+  windows, which it then cannot tell from a drifting background, and its value
+  moves with `--width`. Use it where the background is known to drift, and
+  read the change test first.
 - **Species fitted in the same window have correlated errors.** Results folders written
   since 3.0.0rc5 store each fit's covariance, and the analysis uses it in the
-  regressions and the all-species fit. Older folders, and folders without
+  regressions and the all-gas fit. Older folders, and folders without
   `fits.npz`, are analysed with independent errors and a warning.
 - **Aerosols are by mass.** An acid aerosol is counted as its acid content.
   Ratios involving an aerosol are in g g⁻¹, and molar fractions cover the
@@ -235,10 +264,98 @@ How to read it:
 - **More than one source.** The rank table reports how much a second source
   improves the fit beyond what noise would give. A large excess means the
   plume is not one fixed mixture, or the errors understate the scatter. The
-  single-source fractions then average over the mixtures.
+  single-source fractions then average over the mixtures. It counts the
+  gases only, for the reason above: aerosols would always look like extra
+  sources. `scatter` in `ratios.csv` gives each gas's reduced χ² in the
+  all-gas fit and each aerosol's MSWD against the reference gas (1 for a
+  species that follows within its errors).
 - **The errors are still fit errors** (see [Errors and ratios](#errors-and-ratios)). A
   species held at a fit bound, such as an aerosol at zero in most spectra,
   has a linearised two-sided error, and its ratio is fragile.
+
+## From Python
+
+Everything the command line does is a library function, so a script or a
+notebook can run a series, reopen a results folder and draw the same figures.
+`import plumeIR` is light: each name loads its module on first use.
+
+**Running.** `plumeIR.run` does what `plumeIR CONFIG` does, and writes the
+same results folder (`save=False` keeps everything in memory):
+
+```python
+import plumeIR
+
+res = plumeIR.run("layer.ini", parallel=True)          # a SeriesResults
+res.results_dir                                         # the results folder
+```
+
+A script that uses `parallel=True` must guard its top level with
+`if __name__ == "__main__":` (Python starts the workers by re-importing the
+script); a notebook needs no guard. Without it the run stops with an error
+naming the guard.
+
+To see the fits as they come, as the command line's live window does:
+
+```python
+session = plumeIR.start_run("layer.ini")
+for item in session:              # one per spectrum, as its fits finish
+    print(item.index, [f.r2 for f in item.fits])       # one fit per window
+    # session.stop() ends the run early; the folder holds what was fitted
+res = session.finish()
+session.close()                   # detaches the run's log file
+```
+
+**Reopening** a finished folder needs no data, no atmosphere profile and no
+RFM; nothing is recomputed:
+
+```python
+res = plumeIR.load_results("plumeIR_results/layer_20261212-152000")
+
+res.window_labels                 # ['FIT0', 'FIT1', 'FIT3']
+so2, so2_err = res.column("SO2")  # per spectrum, molec cm-2, with fit errors
+res.quantity("FIT1_fov")          # any quantity of `plumeIR plot list`
+res.table                         # every fitted parameter (results_long.csv)
+for (y, x), fit in res.final_ratios().items():          # as in summary.txt
+    print(f"{y}/{x}: {fit.slope:.4g} ± {fit.slope_err:.2g}")
+fits = res.fits(0)                # the first spectrum's fits, by window
+```
+
+**Plots.** Every plot function takes the library's data and an optional
+`ax`; without one it makes its own figure, and it returns `(fig, ax)`. It
+never opens a window or saves a file, so it works the same in a script, a
+notebook or a GUI:
+
+```python
+from plumeIR.plotting import plot_fit, plot_ratio, plot_series
+
+fig, axes = plot_fit(fits["FIT0"])                # spectrum, model, residual
+fig, ax = plot_ratio(res, "HCl", "SO2")           # the ratio and its line
+fig, axes = plot_series(res, ["SO2", "HCl"])      # against time
+fig.savefig("series.png")
+```
+
+The sets of figures the command line writes are functions too, returning
+`{file name: figure}`; `save_figures` writes one:
+
+```python
+from plumeIR.plotting import run_figures, save_figures
+
+save_figures(run_figures(res), "my_plots")        # timeseries.png, ratio_*.png
+```
+
+**Composition analysis** (as `plumeIR analyse`):
+
+```python
+from plumeIR.analysis import analyse_series
+
+analysis, = analyse_series(["plumeIR_results/layer_20261212-152000"])
+analysis.ratios[["series_line", "series_line_err", "change"]]
+```
+
+`plumeIR.build_config(dict)` builds a config without a file,
+`plumeIR.prepare_run(config)` builds the references and parameters once, and
+`plumeIR.fit_spectrum(spectrum, setup)` fits one spectrum with them. The
+code map, with every module, is [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Solar occultation
 

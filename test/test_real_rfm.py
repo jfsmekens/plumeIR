@@ -18,7 +18,7 @@ Coverage:
   F  emission 3-layer T_eff assembly vs a direct full-column RFM radiance
   G  solar chain: H2O continuum decomposition + SolarForwardModel vs direct RFM
   D  aerosol AerosolLUT ↔ mieEODG: 1-D exact at node, MAC≤MEC, interp, 2-D H2SO4
-  H  end-to-end run_from_config on a real layer dataset (smoke test)
+  H  end-to-end run (in memory) on a real layer dataset (smoke test)
 """
 
 from __future__ import annotations
@@ -538,7 +538,7 @@ def test_g_solar_synthetic_recovery(tmp_path, slant_path, tol_lo, tol_hi):
     from plumeIR.forward.solar import SolarForwardModel
     from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
     from plumeIR.reference.solar_reference import build_solar_reference
-    from plumeIR.retrieval.run import _fit_spectrum, build_backend
+    from plumeIR.retrieval.run import fit_windows, build_backend
     from plumeIR.spectra.spectrum import Spectrum, SpectrumType
 
     std = Path(os.path.join(rcfg.get_atm_dir(), "std.atm"))
@@ -590,7 +590,7 @@ def test_g_solar_synthetic_recovery(tmp_path, slant_path, tol_lo, tol_hi):
     spec = Spectrum(x=wn_meas, y=y, x_unit="wn", timestamp=None,
                     filename=Path("syn.spc"), spec_type=SpectrumType.SBM,
                     sun=SunObservation(el_true, np.nan, 0.263, 0.0, 1.0))
-    fr = _fit_spectrum(spec, references={"FIT0": ref}, params={"FIT0": params},
+    fr = fit_windows(spec, references={"FIT0": ref}, params={"FIT0": params},
                        windows={"FIT0": window}, geometry=geom, retrieval=retr,
                        backend=build_backend("nlls"), sigma=None)[0]
     rel = fr.values["CH4"] / truth["CH4"] - 1.0
@@ -682,7 +682,7 @@ def test_d_aero_h2so4_2d_builds_and_queries():
 
 
 # ===========================================================================
-# H — end-to-end run_from_config on a real layer dataset (smoke test)
+# H — end-to-end run (in memory) on a real layer dataset (smoke test)
 # ===========================================================================
 
 from data_paths import MIDAC_DIR
@@ -690,7 +690,7 @@ from data_paths import MIDAC_DIR
 _IMO_DATA = str(MIDAC_DIR)
 
 
-def test_h_run_from_config_end_to_end(tmp_path):
+def test_h_run_end_to_end(tmp_path):
     """
     Drive the whole pipeline on real data: a real layer config (SO2 + HCl
     windows, gas-temperature fitting) pointed at the IMO 2021-08-11 single-beam
@@ -709,7 +709,7 @@ def test_h_run_from_config_end_to_end(tmp_path):
         pytest.skip("IMO 2021-08-11 dataset not available")
 
     from plumeIR.config.parser import read_config, write_config
-    from plumeIR.pipeline import run_from_config
+    from plumeIR.series.run import run
 
     template = Path(__file__).parent / "configs" / "test_layer.ini"
     raw = read_config(str(template))
@@ -723,7 +723,7 @@ def test_h_run_from_config_end_to_end(tmp_path):
 
     # Isolated cache: reference pickles are NumPy-version specific, so an
     # env-shared default cache can break across NumPy 1.x/2.x.
-    rt = run_from_config(cfg_path, cache_dir=tmp_path)
+    rt = run(cfg_path, save=False, cache_dir=tmp_path).table
     df = rt.to_dataframe()
 
     # Both windows ran for all five spectra.

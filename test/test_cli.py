@@ -20,7 +20,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import plumeIR.__main__ as cli
+import plumeIR.cli.main as cli
+import plumeIR.series.run as series_run
 import plumeIR.reference.emission_reference as em_ref
 from plumeIR.config.builder import build_from_raw
 from plumeIR.config.objects import (
@@ -29,11 +30,10 @@ from plumeIR.config.objects import (
 )
 from plumeIR.config.parser import read_config
 from plumeIR.exceptions import ConfigError, FitError
-from plumeIR.output import (
-    RunInfo, make_results_dir, run_summary, write_results,
-)
+from plumeIR.series.folder import RunInfo, make_results_dir, write_results
+from plumeIR.series.summary import run_summary
 from plumeIR.parameters.parameter import Parameter, ParameterKind, ParameterSet
-from plumeIR.pipeline import RunSetup, stream_run, warn_experimental
+from plumeIR.series.prepare import RunSetup, stream_run, warn_experimental
 from plumeIR.reference.reference import _reference_cache_key
 from plumeIR.retrieval.results import FitResult
 from plumeIR.retrieval.run import SpectrumFits, iter_retrieval
@@ -138,9 +138,9 @@ def patched_cli(monkeypatch):
         seen.update(parallel=parallel, n_workers=n_workers)
         return _items(s, fail_index=seen.get("fail_index"))
 
-    monkeypatch.setattr(cli, "prepare_run", fake_prepare)
-    monkeypatch.setattr(cli, "require_rfm", lambda: None)
-    monkeypatch.setattr(cli, "stream_run", fake_stream)
+    monkeypatch.setattr(series_run, "prepare_run", fake_prepare)
+    monkeypatch.setattr(series_run, "require_rfm", lambda: None)
+    monkeypatch.setattr(series_run, "stream_run", fake_stream)
     return seen
 
 
@@ -167,8 +167,8 @@ class TestCommandLine:
         report = PreprocessReport("off", "report", _pd.DataFrame(
             {"spectrum_id": ["a", "b"], **reg}))
         setup = _replace(_fake_setup(), preprocess_report=report)
-        monkeypatch.setattr(cli, "prepare_run", lambda cfg, **kw: setup)
-        monkeypatch.setattr(cli, "stream_run", lambda *a, **k: pytest.fail("fitted"))
+        monkeypatch.setattr(series_run, "prepare_run", lambda cfg, **kw: setup)
+        monkeypatch.setattr(series_run, "stream_run", lambda *a, **k: pytest.fail("fitted"))
         out = tmp_path / "results"
         assert cli.main([str(_layer_ini(tmp_path)), "--preprocess-only",
                          "--output-dir", str(out)]) == 0
@@ -217,7 +217,7 @@ class TestCommandLine:
     def test_handlers_are_removed_after_the_run(self, tmp_path, patched_cli):
         def state():
             return {n: (list(logging.getLogger(n).handlers), logging.getLogger(n).level)
-                    for n in cli._LOGGERS}
+                    for n in series_run.LOGGERS}
         before = state()
         cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(tmp_path / "r")])
         assert state() == before
@@ -237,7 +237,7 @@ class TestCommandLine:
             yield next(items)
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(cli, "stream_run", interrupted)
+        monkeypatch.setattr(series_run, "stream_run", interrupted)
         code = cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(tmp_path / "r")])
         assert code == 130
         results_dir = _only_run_dir(tmp_path / "r")
@@ -252,7 +252,7 @@ class TestCommandLine:
         assert exc.value.code == 2
 
     def test_analyse_after_the_run_then_inspect(self, tmp_path, patched_cli, monkeypatch):
-        import plumeIR.analysis.cli as acli
+        import plumeIR.cli.analyse as acli
         order, viewed = [], []
 
         def fake_analysis(dirs, out_dir, settings=None, *, plots=True, view=False):
@@ -288,13 +288,13 @@ class TestCommandLine:
         assert "Composition analysis failed" in (results_dir / "run.log").read_text()
 
     def test_stopped_run_is_not_analysed(self, tmp_path, monkeypatch, patched_cli):
-        import plumeIR.analysis.cli as acli
+        import plumeIR.cli.analyse as acli
 
         def interrupted(s, **kw):
             yield next(_items(s))
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(cli, "stream_run", interrupted)
+        monkeypatch.setattr(series_run, "stream_run", interrupted)
         monkeypatch.setattr(acli, "run_analysis", lambda *a, **k: pytest.fail("analysed"))
         assert cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(tmp_path / "r"),
                          "--analyse"]) == 130
@@ -309,16 +309,16 @@ class TestCommandLine:
 
     def test_run_without_fits_loads_for_analysis(self, tmp_path, patched_cli):
         from plumeIR.exceptions import ResultsFolderError
-        from plumeIR.output import load_results
+        from plumeIR.series.results import load_results
         out = tmp_path / "results"
         cli.main([str(_layer_ini(tmp_path)), "--output-dir", str(out)])
         results_dir = _only_run_dir(out)
-        assert load_results(results_dir).fits is not None
+        assert load_results(results_dir).archive is not None
         (results_dir / "fits.npz").unlink()         # a run written before 2026-11-12
         with pytest.raises(ResultsFolderError, match="fits.npz"):
             load_results(results_dir)
-        stored = load_results(results_dir, require_fits=False)
-        assert stored.fits is None and len(stored.table.df)
+        reopened = load_results(results_dir, require_fits=False)
+        assert reopened.archive is None and len(reopened.table.df)
 
     def test_config_error_creates_no_folder(self, tmp_path, patched_cli):
         cfg = _layer_ini(tmp_path, geom="no_gas : True")
@@ -351,7 +351,7 @@ class TestRunFolder:
         assert b.name == "cfg_20261110-120000_2"
 
     def test_summary_per_window(self, tmp_path):
-        from plumeIR.pipeline import collect_run
+        from plumeIR.series.prepare import collect_run
         setup = _fake_setup()
         table = collect_run(setup, list(_items(setup, fail_index=0)))
         long_csv, wide_csv = write_results(table, tmp_path)
@@ -366,7 +366,7 @@ class TestRunFolder:
 
     def test_summary_columns_never_touch(self):
         # 1020 spectra once printed "2450-25501020/1020 (100.0%)".
-        from plumeIR.output import _table
+        from plumeIR.series.summary import _table
         lines = _table(["window", "range [cm-1]", "converged", "R2 median"],
                        [["FIT0", "2450-2550", "1020/1020 (100.0%)", "0.99679"],
                         ["CO2_atm/H2O_atm", "20-21", "9/9 (100.0%)", "-"]])

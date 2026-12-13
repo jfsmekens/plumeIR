@@ -124,7 +124,7 @@ class TestSelectionAndBackground:
 
     def test_older_run_column_read_as_mir(self, tmp_path, run):
         from plumeIR.analysis.xgas import read_observations
-        from plumeIR.output import WIDE_NAME
+        from plumeIR.series.names import WIDE_NAME
         _, obs, *_ = run
         obs.rename(columns={COL_VISIBLE["mir"]: "sun_visible_fraction"}).to_csv(tmp_path / WIDE_NAME)
         back = read_observations(tmp_path)
@@ -227,47 +227,56 @@ class TestFallbacks:
 class TestFigures:
 
     def test_save_xgas_figures(self, run, tmp_path):
-        from plumeIR.plotting.xgas import save_xgas_figures
+        from plumeIR.plotting.figure_sets import save_figures, xgas_figures
         *_, xt = run
-        paths = save_xgas_figures(xt, tmp_path, "S")
+        paths = save_figures(xgas_figures(xt, "S"), tmp_path)
         assert [p.name for p in paths] == ["xgas_timeseries.png", "xgas_delta.png"]
         assert all(p.stat().st_size > 0 for p in paths)
 
     @pytest.mark.parametrize("color_by", ["gas", "window", "time", "visible", "plume"])
     def test_every_colouring_draws(self, run, tmp_path, color_by):
-        from plumeIR.plotting.xgas import save_xgas_figures
+        from plumeIR.plotting.figure_sets import save_figures, xgas_figures
         *_, xt = run
-        paths = save_xgas_figures(xt, tmp_path, "S", color_by=color_by)
+        paths = save_figures(xgas_figures(xt, "S", color_by=color_by), tmp_path)
         assert len(paths) == 2 and all(p.stat().st_size > 0 for p in paths)
 
     def test_gas_colour_is_the_species_colour(self, run):
         from matplotlib.colors import to_rgba
         from matplotlib.figure import Figure
         from plumeIR.constants import gas_color
-        from plumeIR.plotting.xgas import draw_xgas
+        from plumeIR.plotting.xgas import plot_xgas
         *_, xt = run
         ax = Figure().add_subplot()
-        filled = draw_xgas(ax, xt, "CO2")["FIT0"][0]
+        plot_xgas(xt, "CO2", ax=ax)
+        filled = next(c for c in ax.collections if c.get_label().startswith("FIT0"))
         assert tuple(filled.get_facecolor()[0]) == pytest.approx(to_rgba(gas_color("CO2")))
 
     def test_one_window_on_the_scale_of_all(self, run):
         from matplotlib.figure import Figure
-        from plumeIR.plotting.xgas import draw_xgas
+        from plumeIR.plotting.xgas import plot_xgas
         *_, xt = run
         both, one, none = (Figure().add_subplot() for _ in range(3))
-        w = list(draw_xgas(both, xt, "CO2"))[0]
-        assert list(draw_xgas(one, xt, "CO2", window=w)) == [w]
-        assert draw_xgas(none, xt, "CO2", window="FIT9") == {}
+        def windows(ax):
+            return [c.get_label().split()[0] for c in ax.collections
+                    if not c.get_label().startswith("_")]
+
+        plot_xgas(xt, "CO2", ax=both)
+        w = windows(both)[0]
+        plot_xgas(xt, "CO2", window=w, ax=one)
+        plot_xgas(xt, "CO2", window="FIT9", ax=none)
+        assert windows(one) == [w]
+        assert windows(none) == []
         assert one.get_ylim() == both.get_ylim() == none.get_ylim()
 
     def test_unknown_colouring(self, run, tmp_path):
-        from plumeIR.plotting.xgas import save_xgas_figures
+        from plumeIR.plotting.figure_sets import save_figures, xgas_figures
         *_, xt = run
         with pytest.raises(PlumeIRError, match="color_by"):
-            save_xgas_figures(xt, tmp_path, color_by="rainbow")
+            save_figures(xgas_figures(xt, color_by="rainbow"), tmp_path)
 
     def test_a_quantity_by_name(self, run, tmp_path, caplog):
-        from plumeIR.plotting.xgas import _Coloring, check_color_by, save_xgas_figures
+        from plumeIR.plotting.figure_sets import save_figures, xgas_figures
+        from plumeIR.plotting.xgas import _Coloring, check_color_by
         table, *_, xt = run
         q = QuantityTable.from_table(table, SolarGeometry(obs_height=0.5, atm_path=Path("/x")))
         name = f"{q.windows[0]}_R2"
@@ -275,15 +284,15 @@ class TestFigures:
         c = _Coloring(xt, "SO2", ["FIT0"], q)
         np.testing.assert_array_equal(c.colors.values,
                                       q.resolve("SO2", xt.spectrum_id).values)
-        assert save_xgas_figures(xt, tmp_path, color_by="SO2", quantities=q)
+        assert save_figures(xgas_figures(xt, color_by="SO2", quantities=q), tmp_path)
         # a comparison's series need not all have it
         assert check_color_by("FIT9_CO", q) == "gas" and "FIT9_CO" in caplog.text
 
     def test_no_delta_figure_without_background(self, tmp_path):
-        from plumeIR.plotting.xgas import save_xgas_figures
+        from plumeIR.plotting.figure_sets import save_figures, xgas_figures
         table, obs, *_ = _run(clear=0)
         xt = xgas_table(table, composition_table(table, CONFIG), obs)
-        assert [p.name for p in save_xgas_figures(xt, tmp_path)] == ["xgas_timeseries.png"]
+        assert [p.name for p in save_figures(xgas_figures(xt), tmp_path)] == ["xgas_timeseries.png"]
 
 
 def test_whole_second_ids_parse():

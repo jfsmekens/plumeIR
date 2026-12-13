@@ -34,6 +34,7 @@ from types import MappingProxyType
 from plumeIR.constants import (
     APOD_TYPES, CONTINUUM_GASES, POSSIBLE_AEROSOLS, POSSIBLE_GASES,
 )
+from plumeIR.regression import RATIO_REGRESSIONS as _RATIO_REGRESSIONS
 from plumeIR.standards import (
     ATM_TEMP_RANGE, DEFAULT_ATM_TEMP_STEP, DEFAULT_PLUME_TEMP_STEP, PLUME_TEMP_RANGE,
 )
@@ -69,10 +70,9 @@ PATH_TRACERS: tuple[str, ...] = ("CH4", "N2O")
 #: of the fit panels of the live display and the inspector.
 PATH_SECTION: str = "PATH"
 
-#: Regression methods for gas ratios: Siegel repeated medians (robust, the
-#: default), Theil-Sen (robust), orthogonal distance regression (errors on
-#: both axes, weighted by the fit errors).  Re-exported by ``objects``.
-RATIO_REGRESSIONS: tuple[str, ...] = ("siegel", "theil", "odr")
+#: Regression methods for gas ratios (``plumeIR.regression``).  Re-exported by
+#: ``objects``.
+RATIO_REGRESSIONS = _RATIO_REGRESSIONS
 
 #: Modes of a preprocessing product (``*PREPROCESS``): not measured, measured and written only, or
 #: measured and applied to the spectra the windows fit.
@@ -647,9 +647,10 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
     Key("PLOT", "scroll", "int", 200, low=3.0,
         expect="an integer of at least 3 (a regression needs three points)",
         help="Number of latest spectra highlighted and regressed while a run is live"),
-    Key("PLOT", "regression", "str", "siegel", choices=RATIO_REGRESSIONS,
-        ignore_case=True, help="Ratio regression: Siegel repeated medians, Theil-Sen, or odr "
-             "(York et al. 2004, weighted by both columns' fit errors)"),
+    Key("PLOT", "regression", "str", "odr", choices=RATIO_REGRESSIONS,
+        ignore_case=True, help="Ratio regression: odr (orthogonal distance regression, "
+             "weighted by both columns' fit errors, solved by York et al. 2004), siegel "
+             "(Siegel repeated medians) or theil (Theil-Sen)"),
     Key("PLOT", "color_by", "str", None, none="one colour for every spectrum",
         help="Colour of the points on the ratio plots: a target (e.g. N2O, plume_temp), any "
              "window's parameter or fit quality (FIT3_atm_temp, FIT1_R2), time, sun_fraction "

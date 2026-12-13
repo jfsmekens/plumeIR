@@ -1,17 +1,29 @@
 """
 Tests for the installation helpers: the RFM start-up check
-(plumeIR.rfm_setup) and the package versions in the run record
-(plumeIR.provenance).
+(plumeIR.rfm_setup), the package versions in the run record
+(plumeIR.provenance), and the installed ``plumeIR`` command.
+
+The rest of the suite, and every validation script, calls ``python -m
+plumeIR`` or ``plumeIR.cli.main.main`` directly, so neither notices an entry
+point that ``pyproject.toml`` names wrongly, nor a launcher installed before
+the entry point moved (``plumeIR.__main__:main`` until 2026-12-10,
+``plumeIR.cli.main:main`` since): ``pip`` writes the launcher at install time
+and an editable install does not rewrite it (added 2026-12-12).
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
 
-import plumeIR.__main__ as cli
+import plumeIR
+import plumeIR.cli.main as cli
 from plumeIR.provenance import RECORDED, describe, package_versions
 from plumeIR.rfm_setup import (
     RFM_CITATION, RFM_URL, RFMNotFoundError, check_rfm, require_rfm,
@@ -162,3 +174,42 @@ class TestExamples:
                 value = (raw.get(section) or {}).get(key)
                 assert value is None or not Path(str(value)).is_absolute(), \
                     f"{path.name}: {section}.{key} is an absolute path"
+
+
+# =============================================================================
+# The installed command
+# =============================================================================
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _scripts() -> dict[str, str]:
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        project = tomllib.load(f)["project"]
+    return {**project.get("scripts", {}), **project.get("gui-scripts", {})}
+
+
+def test_every_entry_point_resolves():
+    """Each ``[project.scripts]`` target is an importable callable."""
+    scripts = _scripts()
+    assert "plumeIR" in scripts
+    for name, target in scripts.items():
+        module, _, attr = target.partition(":")
+        assert callable(getattr(importlib.import_module(module), attr)), f"{name} = {target}"
+
+
+def test_installed_command_runs():
+    """
+    The ``plumeIR`` launcher beside this interpreter starts and reports this
+    version.  Skipped where plumeIR is not installed as a command.
+    """
+    bindir = Path(sys.executable).parent
+    launcher = next((p for p in (bindir / "plumeIR", bindir / "plumeIR.exe") if p.exists()), None)
+    if launcher is None:
+        pytest.skip(f"no plumeIR command in {bindir}")
+    done = subprocess.run([str(launcher), "--version"], capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0 and plumeIR.__version__ in done.stdout, (
+        f"{launcher} --version failed (exit {done.returncode}); a launcher installed "
+        f"before the entry point changed: reinstall with `pip install -e . --no-deps` "
+        f"from the repository.\n{done.stderr[-600:]}")

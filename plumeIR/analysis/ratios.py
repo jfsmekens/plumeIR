@@ -1,7 +1,7 @@
 """
 Gas ratios over moving windows and per series.
 
-:func:`moving_ratio` fits, for every spectrum, the York line of one gas
+:func:`moving_ratio` fits, for every spectrum, the ODR line of one gas
 against another over the spectra in a window around it, giving the ratio at
 the acquisition rate: slope, its error (scaled by √MSWD when above 1, as
 :func:`plumeIR.regression.york_fit` quotes it), intercept, MSWD and n.  The
@@ -163,6 +163,62 @@ def window_indices(comp: CompositionTable, at: int, width: float, *,
     return idx[lo[j]:hi[j]]
 
 
+def window_extent(mr: MovingRatio) -> pd.DataFrame:
+    """
+    The extent of every window of a moving ratio, from its own table.
+
+    The windows :func:`moving_ratio` fitted (same bounds, same segments),
+    for plots that show them: the span behind a selected point, and the
+    stretches where a window is cut short by the start or end of a segment
+    (those points rest on fewer spectra).
+
+    Parameters
+    ----------
+    mr : MovingRatio
+        Whole, or one series of it (:meth:`MovingRatio.select`).
+
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed like ``mr.table``: ``first`` and ``last``, the rows (positions
+        into ``mr.table``, inclusive) the window spans, and ``cut_short``,
+        True where the window would reach beyond its segment.
+
+    Raises
+    ------
+    PlumeIRError
+        For a window in minutes on a table without times.
+    """
+    t = mr.table
+    n = len(t)
+    by_count = mr.unit == "spectra"
+    time = pd.DatetimeIndex(t["time"])
+    if not by_count and time.isna().any():
+        raise PlumeIRError("a window in minutes needs acquisition times")
+    seconds = (np.zeros(n) if by_count or n == 0
+               else (time - time.min()).total_seconds().to_numpy(float))
+    width = mr.width if by_count else 60.0 * mr.width
+    first = np.zeros(n, dtype=int)
+    last = np.zeros(n, dtype=int)
+    short = np.zeros(n, dtype=bool)
+    segment = t["segment"].to_numpy()
+    for k in pd.unique(segment):
+        idx = np.flatnonzero(segment == k)
+        pos = idx.astype(float) if by_count else seconds[idx]
+        lo, hi = _window_bounds(pos, width, mr.placement, by_count)
+        first[idx], last[idx] = idx[lo], idx[hi - 1]
+        if by_count:
+            m, j = int(round(width)), np.arange(idx.size)
+            reach_lo = j - (m // 2 if mr.placement == "centred" else m - 1)
+            reach_hi = j + (m - m // 2 if mr.placement == "centred" else 1)
+            short[idx] = (reach_lo < 0) | (reach_hi > idx.size)
+        elif mr.placement == "centred":
+            short[idx] = (pos - width / 2 < pos[0]) | (pos + width / 2 > pos[-1])
+        else:
+            short[idx] = pos - width < pos[0]
+    return pd.DataFrame({"first": first, "last": last, "cut_short": short}, index=t.index)
+
+
 def _error_correlation(comp: CompositionTable, y: str, x: str, excess: bool,
                        r: float | None) -> np.ndarray:
     """
@@ -218,7 +274,7 @@ def moving_ratio(
     mass: bool | None = None,
 ) -> MovingRatio:
     """
-    The York line of ``y`` against ``x`` in a window around every spectrum.
+    The ODR line of ``y`` against ``x`` in a window around every spectrum.
 
     Parameters
     ----------
@@ -301,7 +357,7 @@ def _block_jackknife(slope_without, labels: np.ndarray) -> tuple[float, int]:
 def quoted_error(table: pd.DataFrame) -> np.ndarray:
     """
     The error to quote for each line of a :func:`series_ratios` or
-    :func:`pooled_ratio` table: the jackknife where it exists, else York's.
+    :func:`pooled_ratio` table: the jackknife where it exists, else the ODR's.
     """
     york = table["slope_err"].to_numpy(float)
     if "slope_err_jk" not in table:
@@ -312,18 +368,21 @@ def quoted_error(table: pd.DataFrame) -> np.ndarray:
 
 def series_ratios(comp: CompositionTable, y: str, x: str, *, by: str = "series",
                excess: bool = False, min_points: int = MIN_POINTS,
-               r: float | None = None, jackknife_width: float | None = JACKKNIFE_WIDTH,
+               r: float | None = None, jackknife_width: float | None = None,
                unit: str = "minutes", mass: bool | None = None) -> pd.DataFrame:
     """
-    One York line of ``y`` against ``x`` per series (or acquisition segment).
+    One ODR line of ``y`` against ``x`` per series (or acquisition segment).
 
-    The York error (``slope_err``, √MSWD-scaled above 1) assumes one
-    composition over the series and independent points.  ``slope_err_jk`` is a
-    delete-one-block jackknife over consecutive blocks of
-    ``jackknife_width``: it also carries slow variation between stretches
-    of the series and correlation between neighbouring spectra, and is the
-    error to quote.  Measured on the layer validation series (2026-11-16):
-    1.4-1.9× the York error, where noise
+    The ODR error (``slope_err``, √MSWD-scaled above 1) assumes one
+    composition over the series and independent points; whether the first
+    holds is :func:`plumeIR.analysis.change.ratio_change`'s question.
+    ``slope_err_jk``, with ``jackknife_width``, is a delete-one-block
+    jackknife over consecutive blocks of that width: it also carries slow
+    variation between stretches of the series and correlation between
+    neighbouring spectra (an option since 2026-12-12, developer: where the
+    composition changes it measures that change, not an error, and with 13
+    blocks it is itself uncertain by ~20%).  Measured on the layer validation series (2026-11-16):
+    1.4-1.9× the ODR error, where noise
     correlated at the observed lag-1 0.35 would give 1.07×; on synthetic
     data both are calibrated (error / scatter 0.94-1.00).
 
@@ -331,7 +390,8 @@ def series_ratios(comp: CompositionTable, y: str, x: str, *, by: str = "series",
     ----------
     by : {'series', 'segment'}
     jackknife_width : float or None
-        Block width in ``unit``; ``None`` for no jackknife (NaN).
+        Block width in ``unit`` (:data:`JACKKNIFE_WIDTH` is the analysis's);
+        ``None``, the default, for no jackknife (NaN).
     unit : {'minutes', 'spectra'}
     r : float or None
         As for :func:`moving_ratio`.
@@ -378,7 +438,7 @@ def window_spread(mr: MovingRatio, *, by: str = "series",
     """
     The spread of the moving-window slopes within each series (or segment).
 
-    A series' single York line hides how much its composition moved: on the
+    A series' single ODR line hides how much its composition moved: on the
     layer validation series HCl/SO2 is 0.0358 ± 0.0005 over the series while its
     1-minute windows range over 0.029-0.040 (5-95%).  This gives that range
     beside :func:`series_ratios`, for comparing series whatever their length.
