@@ -122,29 +122,6 @@ def _check_value(errors: list[str], where: str, key: Key, val: object,
             _e(errors, f"{where}: expected one of {list(key.choices)}, got {val!r}")
 
 
-#: The air at the instrument (temperature, pressure) has one key per
-#: geometry family: the layer path's ``atm_*`` and the emission/solar
-#: observer's ``obs_*``.  A value entered under the other family's name is
-#: an error, never ignored; one key per quantity in every geometry is planned.
-_AIR_AT_INSTRUMENT = {
-    ("layer", "obs_temp"): "atm_temp", ("layer", "obs_pres"): "atm_pres",
-    ("emission", "atm_temp"): "obs_temp", ("emission", "atm_pres"): "obs_pres",
-    ("solar", "atm_temp"): "obs_temp", ("solar", "atm_pres"): "obs_pres",
-}
-
-
-def _air_at_instrument_error(where: str, gtype: str, name: str) -> str:
-    """The message for an air-at-the-instrument value under the wrong name."""
-    other = _AIR_AT_INSTRUMENT[(gtype, name)]
-    if gtype == "layer":
-        return (f"{where}: the layer geometry takes the air at the instrument "
-                f"as {other} (the ambient path at observer height); use "
-                f"{other} instead of {name}")
-    return (f"{where}: the {gtype} geometry takes the air at the instrument as "
-            f"{other} (acting on the profile with sounding : surface); "
-            f"{name} is the layer geometry's name; use {other} instead")
-
-
 def _within(key: Key, val: float) -> bool:
     """Whether a number lies within the key's limits."""
     if key.low is not None and (val <= key.low if key.low_open else val < key.low):
@@ -203,10 +180,7 @@ def _check_section(errors: list[str], raw: dict, section: str, label: str,
             logger.warning("%s: unknown key, ignored", where)
             continue
         if gtype is not None and not key.used_in(gtype):
-            if val is not None and section == "GEOMETRY" \
-                    and (gtype, name.lower()) in _AIR_AT_INSTRUMENT:
-                _e(errors, _air_at_instrument_error(where, gtype, name.lower()))
-            elif val is not None:
+            if val is not None:
                 logger.warning("%s: not used by the %s geometry, ignored",
                                where, gtype)
             continue
@@ -540,40 +514,61 @@ def _check_path_tracer(errors: list[str], fits: list[dict], geom: dict,
            f"e.g. N2O when CH4 is a target)")
 
 
+#: The observer measurements (DEFER-31): single values, or a log.
+_OBSERVER_KEYS = ("obs_temp", "obs_pres", "obs_rh")
+
+
 def _check_sounding(errors: list[str], geom: dict, gtype: str | None = None) -> None:
     """
-    ``*GEOMETRY sounding`` and the keys it needs.
+    ``*GEOMETRY sounding`` and the observer measurements: the keys a profile
+    build needs.
 
-    Any profile build needs ``lat`` (gravity); ``auto`` needs ``lon`` too;
-    ``surface`` needs at least one observation.  Observations given without
-    ``surface`` are ignored with a warning, so a config written when they
-    were inert does not change its profile silently; except ``obs_pres`` in
-    the solar geometry, which always sets the dry-air column for Xgas.
+    The profile is rebuilt (hydrostatic heights, which need ``lat`` for
+    gravity) with a sounding or any observer measurement, single or logged;
+    ``auto`` needs ``lon`` too.
     """
     value = geom.get("sounding")
     mode = (str(value).strip().lower() if value is not None else None)
-    if mode is not None and mode not in ("auto", "surface"):
+    if mode is not None and mode != "auto":
         mode = "file"
-    obs = [k for k in ("obs_temp", "obs_rh", "obs_pres") if geom.get(k) is not None]
-    # Observations that only a surface profile would use.
-    unused = [k for k in obs if not (gtype == "solar" and k == "obs_pres")]
-    if mode is None:
-        if unused:
-            logger.warning("GEOMETRY.%s: used only with sounding : surface; ignored",
-                           ", ".join(unused))
+    obs = [k for k in _OBSERVER_KEYS + ("obs_log",) if geom.get(k) is not None]
+    if mode is None and not obs:
         return
     needed = ("lat", "lon") if mode == "auto" else ("lat",)
+    why = (f"with sounding : {value}" if mode is not None
+           else f"with {', '.join(obs)} (the profile is moved to the observer)")
     for name in needed:
         if geom.get(name) is None:
-            _e(errors, f"GEOMETRY.{name}: required with sounding : {value} "
+            _e(errors, f"GEOMETRY.{name}: required {why} "
                f"({'to find the nearest sounding and ' if mode == 'auto' else ''}"
                f"for gravity in the hydrostatic heights)")
-    if mode == "surface" and not obs:
-        _e(errors, "GEOMETRY.sounding: surface needs at least one of obs_temp, "
-           "obs_rh, obs_pres")
-    if mode != "surface" and unused:
-        logger.warning("GEOMETRY.%s: used only with sounding : surface, not "
-                       "with a sounding; ignored", ", ".join(unused))
+
+
+def _check_observer(errors: list[str], geom: dict, gtype: str) -> None:
+    """
+    The observer measurements that need more than one key.
+
+    Layer: temperature and pressure are required, as single values or in
+    ``obs_log`` (whose columns the builder checks: the file is read there).
+    ``obs_log`` and ``dt_prox_from`` are exclusive: both set ``dt_prox`` per
+    spectrum.
+    """
+    log = geom.get("obs_log")
+    if gtype == "layer" and log is None:
+        for name, column, what in (
+                ("obs_temp", "temp", "temperature (it sets the line strengths and "
+                                     "the a priori of atm_temp)"),
+                ("obs_pres", "pres", "pressure (it sets the line widths)")):
+            if geom.get(name) is None:
+                _e(errors, f"GEOMETRY.{name}: required in the layer geometry: the air "
+                   f"{what} measured at the instrument, at the time of measurement; "
+                   f"no standard atmosphere stands in. Or give obs_log with a "
+                   f"{column} column")
+    if log is not None and gtype == "emission" and geom.get("dt_prox_from") is not None:
+        _e(errors, f"GEOMETRY.obs_log and dt_prox_from : {geom['dt_prox_from']} both "
+           f"set dt_prox per spectrum (the logged temperature, or the opaque-band "
+           f"brightness temperature); choose one. summary.txt compares the log "
+           f"with the brightness temperature either way")
 
 
 def validate(raw: dict, *, check_files: bool = True) -> None:
@@ -649,6 +644,8 @@ def validate(raw: dict, *, check_files: bool = True) -> None:
 
     if gtype in ("emission", "solar"):
         _check_sounding(errors, geom, gtype)
+    if gtype in GEOMETRIES:
+        _check_observer(errors, geom, gtype)
     if gtype == "emission" and geom.get("dt_prox_from") is not None \
             and geom.get("fit_dt_prox") is True:
         _e(errors, f"GEOMETRY.dt_prox_from : {geom['dt_prox_from']} holds dt_prox "

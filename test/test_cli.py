@@ -450,6 +450,23 @@ class TestRunTimeChecks:
         warn_experimental(layer, Retrieval(geometry_type=GeometryType.LAYER))
         assert caplog.text == ""
 
+    @pytest.mark.parametrize("plume_gases, plume_aero, expected", [
+        (("HF",), (), "HF in the layer geometry (FIT4) is experimental"),
+        (("SO2",), ("H2SO4_aq", "WATER"),
+         "Aerosols in the layer geometry (FIT4 ['H2SO4_aq', 'WATER']) are experimental"),
+        (("SO2",), (), None),
+    ])
+    def test_layer_hf_and_aerosols_warn(self, caplog, plume_gases, plume_aero, expected):
+        """Unvalidated in the layer geometry (developer, 2026-12-13)."""
+        caplog.set_level(logging.WARNING, logger="plumeIR")
+        layer = LayerGeometry(pathlength=1.0, atm_temp=290.0, atm_pres=1000.0,
+                              plume_temp=450.0, plume_pres=1000.0)
+        window = FitWindowConfig(label="FIT4", wn_start=4020.0, wn_stop=4060.0,
+                                 atm_gases=("H2O",), plume_gases=plume_gases,
+                                 plume_aero=plume_aero, targets=plume_gases, polydeg=2)
+        warn_experimental(layer, Retrieval(geometry_type=GeometryType.LAYER), [window])
+        assert (expected in caplog.text) if expected else caplog.text == ""
+
     def test_dual_gas_warns(self, caplog):
         caplog.set_level(logging.WARNING, logger="plumeIR")
         layer = LayerGeometry(pathlength=1.0, atm_temp=290.0, atm_pres=1000.0,

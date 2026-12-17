@@ -132,8 +132,6 @@ class SeriesResults:
         backgrounds (layer only).
     background : dict[str, float] or None
         Ambient VMR [ppmv] per gas, overriding ``standards.BACKGROUND_VMR``.
-    rh : float or None
-        Relative humidity [%] for the H2O background.
     dual : iterable of str or None
         Target gases fitted in both roles in their window, whose target is
         the plume part alone: background 0.  Found from ``windows`` when those
@@ -162,7 +160,6 @@ class SeriesResults:
         params: dict | None = None,
         geometry=None,
         background: dict | None = None,
-        rh: float | None = None,
         dual: Iterable[str] | None = None,
         quantities: QuantityTable | None = None,
         dry_air=None,
@@ -184,7 +181,6 @@ class SeriesResults:
         self._geometries = {label: geometry for label in self._windows}
         self.geometry = geometry
         self.background_vmr: dict[str, float] = {**BACKGROUND_VMR, **(background or {})}
-        self.rh = rh
         self.quantities = quantities if quantities is not None else QuantityTable.for_windows(
             self._windows, self._params, geometry)
         self._dry_air = dry_air
@@ -260,7 +256,7 @@ class SeriesResults:
         out = cls(targets, ratios=plot.ratios, regression=plot.regression,
                   n_spectra=setup.n_spectra, windows=setup.windows,
                   params=setup.params, geometry=setup.geometry,
-                  background=plot.background, rh=plot.rh, quantities=quantities,
+                  background=plot.background, quantities=quantities,
                   dry_air=setup.dry_air)
         # Every spectrum is loaded before the first fit, so a live run knows
         # them all (and their times) from the start.
@@ -302,7 +298,7 @@ class SeriesResults:
                     & df[COL_WINDOW].isin(rows.loc[rows[COL_SPECIES] == sp,
                                                    COL_WINDOW])).any()]
         out = cls(targets, ratios=plot.ratios, regression=plot.regression,
-                  geometry=geometry, background=plot.background, rh=plot.rh,
+                  geometry=geometry, background=plot.background,
                   dual=dual,
                   quantities=(quantities if quantities is not None
                               else QuantityTable.from_table(table, geometry)))
@@ -648,7 +644,7 @@ class SeriesResults:
             return np.nan
         if species in self.dual:
             return 0.0
-        column = ambient_column(species, self.geometry, self.background_vmr, self.rh)
+        column = ambient_column(species, self.geometry, self.background_vmr)
         if not np.isfinite(column):
             return np.nan
         return float(molec_cm2_to_g_m2(column, species)) if mass else column

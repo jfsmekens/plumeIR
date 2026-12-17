@@ -337,25 +337,52 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         required=_GEO_LAYER,
         none="ambient at plume_height, from the atmosphere profile (emission, solar)",
         help="Plume temperature, plume_temp (a priori when fitted)"),
+    # Measurements at the observer (DEFER-31, 2026-12-16): ground truth, used
+    # in every geometry for what applies; never silently dropped.
+    Key("GEOMETRY", "obs_temp", "float", None, unit="K", **_POSITIVE,
+        none="layer: required (or a temp column in obs_log); emission and "
+             "solar: the profile's",
+        help="Air temperature measured at the observer, at the time of "
+             "measurement. Layer: the ambient path's temperature (the "
+             "parameter atm_temp is held at it, or fitted from it). Emission "
+             "and solar: the profile's temperature at obs_height, the offset "
+             "tapering to none 2 km above it over a sounding, to the "
+             "tropopause over the climatology alone"),
+    Key("GEOMETRY", "obs_pres", "float", None, unit="hPa", **_POSITIVE,
+        none="layer: required (or a pres column in obs_log); emission and "
+             "solar: the profile's",
+        help="Air pressure measured at the observer, at the time of "
+             "measurement. Layer: the ambient path's pressure, at which the "
+             "gas tables are built, and plume_pres unless set. Emission and "
+             "solar: the whole profile's pressures are scaled to it at "
+             "obs_height; solar: also the Xgas dry-air column"),
+    Key("GEOMETRY", "obs_rh", "float", None, unit="%", low=0.0, high=100.0,
+        low_open=True, none="layer: H2O_conc, no H2O background on the ratio "
+             "panels; emission and solar: the profile's",
+        help="Relative humidity over water measured at the observer, at the "
+             "time of measurement. Layer: the ambient H2O reference column "
+             "(unless *DEFAULTS H2O_conc is set) and the H2O background on the "
+             "ratio panels. Emission and solar: the profile's H2O at "
+             "obs_height, the scaling tapering to none 2 km above it"),
+    Key("GEOMETRY", "obs_log", "path", None, must_exist="file",
+        none="the single obs_temp, obs_pres, obs_rh",
+        help="CSV of readings at the observer that change over the series: a "
+             "time column (in the spectra's clock, no time zone) and any of "
+             "temp [K], pres [hPa], rh [%]. Interpolated to each spectrum "
+             "(none may lie outside the log); what is built once per series "
+             "uses the log's median. A quantity in the log may not also be "
+             "given as a single value; not with dt_prox_from"),
 
     # --- *GEOMETRY, layer ----------------------------------------------------
     Key("GEOMETRY", "pathlength", "float", unit="km", **_POSITIVE,
         geometries=_GEO_LAYER, required=_GEO_LAYER,
         help="Total geometric path length through plume and atmosphere"),
-    Key("GEOMETRY", "atm_temp", "float", unit="K", **_POSITIVE,
-        geometries=_GEO_LAYER, required=_GEO_LAYER,
-        help="Ambient air temperature along the path, at the instrument: "
-             "the temperature at your location at the time of measurement. "
-             "The emission and solar geometries take the same quantity as "
-             "obs_temp; obs_temp in a layer config is an error"),
-    Key("GEOMETRY", "atm_pres", "float", unit="hPa", **_POSITIVE,
-        geometries=_GEO_LAYER, required=_GEO_LAYER,
-        help="Ambient air pressure along the path, at the instrument: the "
-             "pressure at your location at the time of measurement. The "
-             "emission and solar geometries take the same quantity as "
-             "obs_pres; obs_pres in a layer config is an error"),
-    Key("GEOMETRY", "plume_pres", "float", unit="hPa", **_POSITIVE,
-        geometries=_GEO_LAYER, required=_GEO_LAYER,
+    # atm_temp / atm_pres left the config 2026-12-16 (DEFER-31): the layer
+    # reads the measurements obs_temp / obs_pres; old configs are migrated
+    # (parser.RENAMED_KEYS).  Internally the names stay: atm_temp is the
+    # path-temperature parameter, atm_pres the gas tables' pressure.
+    Key("GEOMETRY", "plume_pres", "float", None, unit="hPa", **_POSITIVE,
+        geometries=_GEO_LAYER, none="obs_pres (or the obs_log median)",
         help="Plume gas pressure"),
     Key("GEOMETRY", "path_tracer", "str", None, choices=PATH_TRACERS,
         geometries=_GEO_LAYER, none="no path diagnostic",
@@ -369,7 +396,8 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         help="Fit the plume temperature (plume_temp); emission needs an explicit "
              "plume_temp, since its bounds sit about the a priori"),
     Key("GEOMETRY", "fit_atm_temp", "bool", False, geometries=_GEO_LAYER,
-        help="Fit the atmospheric temperature (atm_temp)"),
+        help="Fit the path temperature (the parameter atm_temp), starting from "
+             "obs_temp; held at obs_temp when False"),
     Key("GEOMETRY", "model_plume_emission", "bool", False, geometries=_GEO_LAYER,
         help="Model thermal emission from the hot plume gas, at its own "
              "temperature plumeE_temp (TIR windows only)"),
@@ -437,23 +465,23 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
              "(emission); solar: a fixed true solar elevation for every "
              "spectrum, overriding the ephemeris (synthetic data, files "
              "without usable times)"),
-    Key("GEOMETRY", "obs_height", "float", unit="km", **_POSITIVE,
-        geometries=_GEO_EM_SOLAR, required=_GEO_EM_SOLAR,
-        help="Observer altitude above sea level"),
+    Key("GEOMETRY", "obs_height", "float", None, unit="km", **_POSITIVE,
+        required=_GEO_EM_SOLAR, none="not recorded (layer)",
+        help="Observer altitude above sea level (layer: recorded in summary.txt)"),
     Key("GEOMETRY", "atm_path", "path", geometries=_GEO_EM_SOLAR,
         required=_GEO_EM_SOLAR, must_exist="file", rfm_atm=True,
         help="RFM-format atmosphere profile (a bare name is also looked for "
-             "in RFM's atm directory); with a sounding or surface "
-             "observations, the climatology they are merged into"),
+             "in RFM's atm directory); with a sounding or observer "
+             "measurements, the climatology they adjust"),
     Key("GEOMETRY", "sounding", "path", None, geometries=_GEO_EM_SOLAR,
-        must_exist="file", rfm_atm=True, keywords=("auto", "surface"),
-        none="atm_path as it is",
-        help="Adjust atm_path to the day: a sounding file (University of "
-             "Wyoming CSV or text list); auto (download the sounding nearest "
-             "lat/lon and the series' median time); or surface (obs_temp, "
-             "obs_rh, obs_pres at the observer). Heights are rebuilt "
-             "hydrostatically; the profile built is written to the cache "
-             "and recorded in summary.txt"),
+        must_exist="file", rfm_atm=True, keywords=("auto",),
+        none="atm_path as it is (moved to obs_temp, obs_pres, obs_rh where given)",
+        help="Merge a radiosonde sounding into atm_path: a sounding file "
+             "(University of Wyoming CSV or text list), or auto (download the "
+             "sounding nearest lat/lon and the series' median time). The "
+             "observer measurements then adjust the merged profile. Heights "
+             "are rebuilt hydrostatically; the profile built is written to the "
+             "cache and recorded in summary.txt"),
     Key("GEOMETRY", "sounding_max_km", "float", 300.0, unit="km",
         low=0.0, low_open=True, geometries=_GEO_EM_SOLAR,
         help="sounding auto: farthest station accepted"),
@@ -464,15 +492,13 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
 
     # --- *GEOMETRY, solar ------------------------------------------------
     Key("GEOMETRY", "lat", "float", None, unit="degrees", low=-90.0, high=90.0,
-        geometries=_GEO_EM_SOLAR,
-        none="solar: required unless elev is set; emission: required with "
-             "sounding",
-        help="Site latitude, north positive"),
+        none="solar: required unless elev is set; emission: required with a "
+             "sounding or observer measurements; layer: not recorded",
+        help="Site latitude, north positive (layer: recorded in summary.txt)"),
     Key("GEOMETRY", "lon", "float", None, unit="degrees", low=-180.0, high=180.0,
-        geometries=_GEO_EM_SOLAR,
         none="solar: required unless elev is set; emission: required with "
-             "sounding auto",
-        help="Site longitude, east positive"),
+             "sounding auto; layer: not recorded",
+        help="Site longitude, east positive (layer: recorded in summary.txt)"),
     Key("GEOMETRY", "slant_path", "str", "ray_traced",
         choices=("ray_traced", "plane_parallel"), ignore_case=True,
         geometries=_GEO_SOLAR,
@@ -511,26 +537,6 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         help="1-sigma pointing error of an active sun tracker"),
 
     # --- *GEOMETRY, emission -------------------------------------------------
-    Key("GEOMETRY", "obs_temp", "float", None, unit="K", **_POSITIVE,
-        geometries=_GEO_EM_SOLAR, none="the climatology's",
-        help="sounding surface: air temperature at the observer, i.e. at "
-             "your location at the time of measurement (the offset tapers to "
-             "zero at the tropopause). The layer geometry takes the same "
-             "quantity as atm_temp; atm_temp in an emission or solar config "
-             "is an error"),
-    Key("GEOMETRY", "obs_rh", "float", None, unit="%", low=0.0, high=100.0,
-        low_open=True, geometries=_GEO_EM_SOLAR, none="the climatology's",
-        help="sounding surface: relative humidity over water at the observer "
-             "(the H2O scaling tapers to none 2 km above)"),
-    Key("GEOMETRY", "obs_pres", "float", None, unit="hPa", **_POSITIVE,
-        geometries=_GEO_EM_SOLAR, none="the climatology's",
-        help="Air pressure at the observer, i.e. at your location at the "
-             "time of measurement. With sounding surface, the whole profile's "
-             "pressures are scaled to it; in the solar geometry it also sets "
-             "the dry-air column for Xgas, always when given (otherwise the "
-             "profile's pressure at obs_height). The layer geometry takes the same "
-             "quantity as atm_pres; atm_pres in an emission or solar config is "
-             "an error"),
     Key("GEOMETRY", "fit_dt_prox", "bool", True, geometries=_GEO_EMISSION,
         help="Fit the proximal layer temperature offset"),
     Key("GEOMETRY", "dt_prox", "float", 0.0, unit="K", geometries=_GEO_EMISSION,
@@ -540,9 +546,11 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         ignore_case=True, geometries=_GEO_EMISSION, none="dt_prox as configured",
         help="Hold dt_prox per spectrum from a measurement: opaque_bt, the "
              "spectrum's opaque-band brightness temperature (the air at the "
-             "instrument) minus the profile's temperature at obs_height. "
+             "instrument) minus the profile's temperature at obs_height "
+             "(with obs_temp, the remainder after the thermometer). "
              "Needs the CO2 band below 700 cm-1 or the H2O band at "
-             "1450-1550 cm-1 in the spectra; not with fit_dt_prox : True"),
+             "1450-1550 cm-1 in the spectra; not with fit_dt_prox : True, "
+             "not with obs_log"),
     Key("GEOMETRY", "fit_dt_dist", "bool", True, geometries=_GEO_EMISSION,
         help="Fit the distal layer temperature offset (held at dt_dist when False)"),
     Key("GEOMETRY", "dt_dist", "float", 0.0, unit="K", geometries=_GEO_EMISSION,
@@ -587,8 +595,6 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
         help="Fit the ambient part (GAS_atm) of a gas listed both in atm_gases "
              "and plume_gases: True, False (held at the a priori), or the "
              "gases whose ambient part is fitted"),
-    Key("RETRIEVAL", "use_babs_aero", "bool", True,
-        help="Use the aerosol absorption (Babs) rather than extinction (Bext)"),
     # Two-stage fit (2026-12-01): a free fov can
     # trap the solver far from the answer by widening lines instead of
     # lowering columns (synthetic solar: R² 0.60 at a 6° elevation error,
@@ -656,9 +662,6 @@ KEYS: Mapping[tuple[str, str], Key] = _keys(
              "window's parameter or fit quality (FIT3_atm_temp, FIT1_R2), time, sun_fraction "
              "(solar), tracer (layer: the path from *PATH; solar: XN2O), plume (the SO2 column, "
              "else the first target's) or species (the y species' own colour)"),
-    Key("PLOT", "rh", "float", None, unit="%", low=0.0, high=100.0, low_open=True,
-        expect="a relative humidity in (0, 100] %", none="no H2O background",
-        help="Relative humidity at collection, for the H2O background on ratio panels (layer)"),
 
     # --- *FITn ---------------------------------------------------------------
     Key("FIT", "fit", "bool", False,
@@ -771,9 +774,6 @@ DEFAULTS_FIELDS: Mapping[str, Mapping[str, Key]] = MappingProxyType({
             help="Reference concentration: the mass column the scaling factor is relative to"),
         Key("DEFAULTS", "size", "float", 1.0, unit="µm", **_POSITIVE,
             help="A priori median radius r0 (clipped to the size bounds)"),
-        Key("DEFAULTS", "sigma", "float", None, **_POSITIVE,
-            inert="Not used in v3.0; kept because the repository configs set it",
-            help="Geometric standard deviation of the log-normal size distribution"),
         Key("DEFAULTS", "min_size", "float", None, unit="µm", **_POSITIVE,
             none="lowest LUT radius", help="Lower bound of r0"),
         Key("DEFAULTS", "max_size", "float", None, unit="µm", **_POSITIVE,

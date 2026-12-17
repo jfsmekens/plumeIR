@@ -114,6 +114,8 @@ def _patch_heavy_steps(monkeypatch, cfg, spectra=("S1", "S2")):
     monkeypatch.setattr(pipeline, "build_reference_for",
                         lambda geom, win, *a, **k: f"REF::{win.label}")
     monkeypatch.setattr(pipeline, "load_spectra", lambda data: list(spectra))
+    # The fake spectra are strings: the observer reading cannot be attached.
+    monkeypatch.setattr(pipeline, "observe", lambda spectra, geometry: list(spectra))
 
 
 def test_prepare_stream_collect_wiring(monkeypatch):

@@ -92,6 +92,66 @@ Then try it on a few spectra (`max_spec : 20` in `*DATA`) before the full run.
 | `emission` | spectrometer looking at the sky through the plume, no source | calibrated radiance | validated |
 | `solar` | spectrometer tracking the sun through the plume | single-beam intensity (solar continuum × transmittance) | plume columns and ratios in mid-infrared windows, checked on one day of hand-tracked MIDAC spectra; Xgas, near-infrared windows and sun trackers are experimental (section 3.3) |
 
+### 3.0 The air at the instrument: `obs_temp`, `obs_pres`, `obs_rh`
+
+What you measured at the instrument, at the time of measurement, is entered
+the same way in every geometry: `obs_temp` [K], `obs_pres` [hPa], `obs_rh`
+[%, over water]. These are measurements, and plumeIR uses them wherever they
+apply; none is dropped:
+
+| geometry | what they set |
+|---|---|
+| `layer` | the ambient path's temperature and pressure (both required) and the H2O reference (section 3.1) |
+| `emission`, `solar` | the atmosphere profile at the observer, whatever its source (the climatology alone or merged with a sounding); solar: also the Xgas dry-air column |
+
+In the emission and solar geometries each offset is taken against the
+profile at `obs_height` (not a station's surface value) and applied as
+follows: the pressure scales the whole column, and the heights are rebuilt
+hydrostatically; the humidity is scaled at the observer, tapering to no
+change 2 km above it; the temperature offset at the observer tapers to zero
+2 km above it over a sounding (the sounding measured the air aloft; the
+difference at the ground is the boundary layer), or at the tropopause over
+the climatology alone. The 2 km are counted from the observer: an observer
+at 3.4 km tapers to 5.4 km. An entry more than 5 K or 5 hPa from the profile
+is applied, with a warning: a sunlit thermometer reads warm, and a pressure
+that far off usually means a wrong `obs_height` or barometer. In the emission
+geometry `summary.txt` also sets the median opaque-band brightness
+temperature (the air within metres of the instrument) against `obs_temp`,
+warning above 2 K. A config that adjusts the profile needs `lat` (gravity,
+for the hydrostatic heights).
+
+**Readings that change: `obs_log`.** A long series may see the air warm by
+several kelvin. `obs_log` names a CSV with a `time` column and any of `temp`
+[K], `pres` [hPa], `rh` [%]:
+
+```
+time,temp,pres,rh
+2021-08-11 09:00:00,283.6,973.4,61
+2021-08-11 09:05:00,284.1,973.3,60
+```
+
+The times are written in the spectra's clock (what the instrument's files
+write), without a time zone, so `utc_offset` and `clock_offset_s` apply to
+both alike. Each spectrum gets the readings interpolated linearly to its
+time; a spectrum outside the log is an error, never extrapolated. A quantity
+comes from the log or from its single key, not both; a quantity the log does
+not have can still be a single value. What is built once per series (the
+layer gas tables, the emission and solar profile and tables) uses the log's
+median; per spectrum, the layer's `atm_temp` is held at (or fitted from) the
+logged temperature, the emission `dt_prox` is the logged temperature minus
+the median and the water scaling starts at the logged humidity's, and a
+solar spectrum's Xgas dry-air column follows the logged pressure. Holding
+the pressure at the median costs about 0.5% in line width over ±5 hPa.
+`obs_log` and `dt_prox_from` cannot both be set. `results_wide.csv` has the
+`obs_temp`, `obs_pres`, `obs_rh` each spectrum used, from the log or the
+single values; `summary.txt` the log file with its SHA-256, its medians and
+spread.
+
+(Before rc9 the layer geometry called the temperature and pressure
+`atm_temp` and `atm_pres`, the emission and solar geometries took them only
+with `sounding : surface`, and the H2O ratio-panel humidity was `*PLOT rh`.
+Old configs are read, with a warning naming the new key.)
+
 ### 3.1 Layer geometry
 
 The model is a path of ambient air, `pathlength` long, with a hot plume of
@@ -101,30 +161,35 @@ thickness `plume_thickness` somewhere along it, in front of a hot source.
 |---|---|---|
 | `pathlength` | total distance spectrometer to source [km] | the ambient gases are computed over all of it; no plume column depends on it (see below) |
 | `plume_thickness` | depth of plume along the path [km] | sets the plume's optical path; default 0.05 |
-| `atm_temp` | air temperature at collection [K] | **measure it**; see below |
-| `atm_pres` | air pressure at collection [hPa] | from a barometer, or from altitude |
+| `obs_temp` | air temperature measured at the instrument [K] | **required**; see section 3.0 |
+| `obs_pres` | air pressure measured at the instrument [hPa] | **required**: from a barometer |
+| `obs_rh` | relative humidity measured at the instrument [%] | optional: the ambient H2O reference and the H2O point on ratio panels |
+| `obs_log` | a file of readings over the series | optional, instead of the single values (section 3.0) |
+| `lat`, `lon`, `obs_height` | site position and altitude | optional; recorded in `summary.txt` |
 | `plume_temp` | best guess of the plume gas temperature [K] | the starting value when `plume_temp` is fitted |
-| `plume_pres` | plume pressure [hPa] | normally the same as `atm_pres` |
+| `plume_pres` | plume pressure [hPa] | default: `obs_pres` |
 | `source_temp` | source temperature [K] | a priori; default 1500 K |
 | `fit_plume_temp` | fit the plume temperature | usually in the SO2 window only (section 5.6) |
-| `fit_atm_temp` | fit the ambient temperature | **usually False**; see below |
+| `fit_atm_temp` | fit the path temperature `atm_temp` | **usually False**; see below |
 | `fit_source_temp` | fit the source temperature | |
 | `model_plume_emission` | add the hot gas's own emission | **thermal-infrared windows only** (section 5.7) |
 | `no_gas` | not available in v3.0 | must be False |
 | `path_tracer` | deprecated: use a `*PATH` section | see below |
 
-**The air at the instrument has a different name in each geometry family.**
-The temperature and pressure at your location at the time of measurement are
-`atm_temp` and `atm_pres` in the layer geometry (the ambient path) and
-`obs_temp` and `obs_pres` in the emission and solar geometries (the observer,
-section 3.2). They are the same measurements. Entering them under the other
-family's name is an error, so a value is never dropped silently. (One name for
-both is planned.)
+The ambient path is at the measured `obs_temp` and `obs_pres`: the pressure
+sets the line widths of the ambient gases, the temperature their line
+strengths, so the layer geometry requires both (no standard atmosphere stands
+in). With `obs_rh`, the ambient H2O reference column is the humidity's water
+at that temperature and pressure (unless `*DEFAULTS H2O_conc` sets it, which
+wins), and the H2O ratio panels show the ambient air's point. Only the
+reference moves: fitted H2O columns do not.
 
-**Ambient temperature: measure it and keep it fixed.** `atm_temp` is the air
-temperature along the path, and a thermometer reading at collection is better
-than a fitted value. Fitting it is risky: plume gases are hot, and a fit can
-explain their hot lines with a warmer *atmosphere* instead. In particular,
+**Ambient temperature: measure it and keep it fixed.** The model's path
+temperature is the parameter `atm_temp` (in the results, and in `targets`,
+`fit_atm_temp`, `atm_temp_from`): held at `obs_temp`, or fitted starting from
+it. A thermometer reading at collection is better than a fitted value.
+Fitting it is risky: plume gases are hot, and a fit can explain their hot
+lines with a warmer *atmosphere* instead. In particular,
 **never fit `atm_temp` in a window that targets H2O**. The ambient
 temperature and the H2O column then trade against each other (on the layer
 validation data their correlation was −0.97), and the H2O/SO2 ratio can even
@@ -180,18 +245,19 @@ space); the plume sits between them.
 | `plume_height` | height of the plume centre [km above sea level] | |
 | `plume_thickness` | plume thickness [km] | |
 | `atm_path` | RFM atmosphere profile, e.g. `mls.atm` | a name alone is looked for in RFM's `atm` folder |
-| `sounding` | `auto`, a sounding file, or `surface` | optional: adjusts `atm_path` to the day (section 3.3). The profile matters here: on the validation data the two soundings bracketing the series moved SO2 by −13% and +16%. `dt_prox_from` reduces that |
+| `sounding` | `auto` or a sounding file | optional: merges a radiosonde into `atm_path` (section 3.3). The profile matters here: on the validation data the two soundings bracketing the series moved SO2 by −13% and +16%. `dt_prox_from` and `obs_temp` reduce that |
+| `obs_temp`, `obs_pres`, `obs_rh` | the air measured at the instrument [K, hPa, %] | optional; move the profile to the observer (section 3.0). `lat` is then required |
+| `obs_log` | a file of readings over the series | optional, instead of the single values (section 3.0) |
 | `plume_temp` | leave unset | None = the ambient temperature at `plume_height`, read from the profile |
 | `fit_plume_temp` | leave False | a free plume temperature trades against the column; fitting it needs an explicit `plume_temp` |
 | `fit_dt_prox`, `dt_prox` | proximal-layer temperature offset (fitted by default) | |
-| `dt_prox_from` | `opaque_bt` to take `dt_prox` from each spectrum's opaque bands instead of fitting it | optional; on the validation data it made SO2 much less dependent on the profile. The spectra must include one of the bands (below 700 or 1450-1550 cm⁻¹) |
+| `dt_prox_from` | `opaque_bt` to take `dt_prox` from each spectrum's opaque bands instead of fitting it | optional; on the validation data it made SO2 much less dependent on the profile. The spectra must include one of the bands (below 700 or 1450-1550 cm⁻¹). With `obs_temp`, `dt_prox` is what remains after the thermometer. Not with `obs_log` |
 | `fit_dt_dist`, `dt_dist` | distal-layer temperature offset (fitted by default) | |
 | `h2o_scaling` | how many layers the shared water scaling applies to (0-3) | default 3 |
 | `model_aero_scattering` | add aerosol single scattering | default False |
 | `bb_drift`, `clear_drift` | correct blackbody and clear-sky drift over the series | default True |
 | `use_bbt` | fit brightness temperature instead of radiance | |
 | `fit_difference` | not supported in v3.0 | must be False |
-| `obs_temp`, `obs_rh`, `obs_pres` | the air at your location at the time of measurement [K, %, hPa] | used only with `sounding : surface`; otherwise ignored with a warning |
 
 **Emission data files.** The spectra are calibrated with two blackbody
 measurements and compared with a clear-sky spectrum, all found in the data
@@ -217,8 +283,9 @@ there. The solar line spectrum is always in the model.
 | `lat`, `lon` | site position [degrees, north and east positive] | required |
 | `obs_height` | spectrometer altitude [km above sea level] | |
 | `atm_path` | RFM profile: a climatology for the season and latitude (`sas.atm` subarctic summer, `mls.atm` mid-latitude summer, `tro.atm` tropical, ...) | |
-| `sounding` | `auto`, a sounding file, or `surface` | optional: adjusts `atm_path` to the day (download of the nearest radiosonde, a file you have, or your own `obs_temp`, `obs_rh`, `obs_pres`). Moved the columns of the test data by ≤ 1.5% |
-| `obs_pres` | air pressure at the instrument [hPa] | optional; sets the dry-air column for Xgas, otherwise the profile's pressure at `obs_height` |
+| `sounding` | `auto` or a sounding file | optional: merges the nearest radiosonde, or one you have, into `atm_path`. Moved the columns of the test data by ≤ 1.5% |
+| `obs_temp`, `obs_pres`, `obs_rh` | the air measured at the instrument [K, hPa, %] | optional; move the profile to the observer (section 3.0). `obs_pres` also sets the dry-air column for Xgas, otherwise the profile's pressure at `obs_height` |
+| `obs_log` | a file of readings over the series | optional, instead of the single values; a logged pressure gives each spectrum's Xgas its own dry-air column (section 3.0) |
 | `plume_height` | height of the **middle** of the gas [km above sea level] | the one geometric input the columns depend on (below) |
 | `plume_thickness` | plume thickness [km] | the plume's optical path in the gas tables; the columns barely depend on it |
 | `tracking` | `manual` (by hand) or `active` (a sun tracker) | manual: the pointing uncertainty is estimated per spectrum from how much of the sun is in view; active: `pointing_error`. Only manual has been run on real data |
@@ -410,7 +477,9 @@ windows where their spectral shape is constrained (validated in the emission
 geometry, 750-1250 cm⁻¹).
 
 The layer example fits `WATER` beside `H2SO4_aq` in its 750-1250 cm⁻¹
-window, as v2 did, so its results compare with v2's. On the example data
+window, as v2 did, so its results compare with v2's. Aerosols in the
+layer geometry are experimental (a warning at run time), as is HF there.
+On the example data
 (418 spectra) the window's median R² rises from 0.9654 to 0.9779 and the
 H2SO4_aq/SO2 line moves towards the origin (intercept 1.36 → 0.19 g m⁻²),
 but the slope doubles (0.0063 → 0.0124) and the WATER column does not follow
@@ -553,7 +622,6 @@ in both roles, it applies to the ambient part.
 | `update_params` | start each fit from the previous spectrum's result; serial runs only, so not with `--parallel` |
 | `fit_r0` | fit the aerosol radius (default True) |
 | `fit_wt` | fit the H2SO4_aq weight fraction (default False) |
-| `use_babs_aero` | has no effect in v3.0: the emission model always attenuates with aerosol extinction and emits with aerosol absorption |
 
 ---
 
@@ -563,7 +631,6 @@ in both roles, it applies to the ambient part.
 *PLOT
 ratios     : HCl:SO2, CO2:SO2
 regression : odr
-rh         : 65
 ```
 
 | Key | Use |
@@ -572,7 +639,6 @@ rh         : 65
 | `regression` | `odr` (default: orthogonal distance regression, weighted by both columns' errors, solved by York et al. 2004; the slope's error is scaled by the scatter), `siegel` or `theil` (robust, unweighted) |
 | `color_by` | colour of the points on the ratio plots: a target by name (`N2O`, `plume_temp`), any window's parameter or fit quality (`FIT3_atm_temp`, `FIT1_R2`), `time`, `sun_fraction` (solar), `tracer` (layer: the path from `*PATH`; solar: XN2O), `plume` (the SO2 column, else that of the first target) or `species` (the y species' own colour). One colour when left out; `--color-by` on the command line overrides it. [USAGE.md](USAGE.md#names-of-quantities) lists every name |
 | `scroll` | how many of the latest spectra are highlighted and regressed during a live run |
-| `rh` | relative humidity at collection [%], to draw the ambient H2O point on H2O ratio panels (layer) |
 | `background_<gas>` | ambient mixing ratio [ppmv] for a gas's ambient point, e.g. `background_CO2 : 425`. CO2 (420), CO (0.1) and CH4 (1.9 ppmv) have built-in values |
 
 The ambient point marks where a ratio line should pass with no plume: the
@@ -641,7 +707,9 @@ everywhere and fitted in the HCl window only as a check (section 5.6),
 window whose ambient CH4 checks the path length (section 3.1).
 `pathlength : 2.0` is the path that check measured on these data; the first
 estimate was 1.22 km. The thermal-infrared window fits `WATER` beside
-`H2SO4_aq` as v2 did (section 5.3).
+`H2SO4_aq` as v2 did (section 5.3). That window and the HF window (`*FIT4`)
+are experimental in the layer geometry: v3 has not validated them, and the
+run warns.
 
 ```
 # plumeIR config; every key is described in docs/CONFIG_REFERENCE.md
@@ -660,8 +728,8 @@ atm_temp_step        : 5.0
 *GEOMETRY
 type                 : layer
 pathlength           : 2.0
-atm_temp             : 284.0
-atm_pres             : 973.0
+obs_temp             : 284.0
+obs_pres             : 973.0
 plume_temp           : 450.0
 plume_pres           : 973.0
 plume_thickness      : 0.05
@@ -684,7 +752,6 @@ retrieval_method     : nlls
 use_bounds           : True
 update_params        : False
 fit_r0               : True
-use_babs_aero        : True
 fit_fov              : True
 fov                  : 0.04
 fit_max_opd          : False
@@ -818,7 +885,6 @@ retrieval_method     : nlls
 use_bounds           : True
 update_params        : False
 fit_r0               : True
-use_babs_aero        : True
 fit_fov              : True
 fov                  : 0.03
 fit_max_opd          : False

@@ -349,6 +349,7 @@ def _dry_air_for(fr: FitResult, window: FitWindowConfig | None,
     """
     if dry_air is None or not fr.column_refs:
         return np.nan
+    dry_air = dry_air.for_spectrum(fr.spectrum_id)
     h2o = dry_air.h2o_prior
     if window is not None and "H2O" in window.atm_gases:
         name = window.atm_name("H2O")

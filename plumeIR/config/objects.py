@@ -128,13 +128,17 @@ class LayerGeometry:
     pathlength : float
         Total geometric path length [km].
     atm_temp : float
-        Ambient atmospheric temperature [K].
+        Ambient path temperature [K]: the a priori of the parameter
+        ``atm_temp``, from the measurement ``obs_temp`` (or the median of
+        ``obs_log``'s ``temp``).  The config key is ``obs_temp``; the field
+        keeps the parameter's name.
     atm_pres : float
-        Ambient atmospheric pressure [mbar].
+        Ambient path pressure [hPa], at which the gas tables are built: the
+        measurement ``obs_pres`` (or the median of ``obs_log``'s ``pres``).
     plume_temp : float
         Plume gas temperature [K].
     plume_pres : float
-        Plume gas pressure [mbar].
+        Plume gas pressure [hPa]; ``atm_pres`` unless the config sets it.
     plume_thickness : float
         Thickness of the plume layer [km].
     fit_plume_temp : bool
@@ -154,6 +158,18 @@ class LayerGeometry:
         Ambient gas whose fitted column checks ``pathlength`` after the fits
         (:mod:`plumeIR.path_tracer`); a diagnostic, it changes no fit.
         ``None`` → no diagnostic.
+    obs_rh : float or None
+        Relative humidity at the observer [%] (or the median of
+        ``obs_log``'s ``rh``): the ambient H2O reference column unless
+        ``*DEFAULTS H2O_conc`` is set, and the H2O background on the ratio
+        panels.
+    obs_log : Path or None
+        Readings at the observer over the series
+        (:mod:`plumeIR.atmosphere.observer`); ``atm_temp`` is then held at,
+        or fitted from, the logged temperature per spectrum.
+    lat, lon, obs_height : float or None
+        Site position [deg] and observer altitude [km], recorded in
+        ``summary.txt``.
     """
     pathlength:          float
     atm_temp:            float
@@ -168,6 +184,11 @@ class LayerGeometry:
     source_temp:         float = default("GEOMETRY", "source_temp")
     no_gas:              bool  = default("GEOMETRY", "no_gas")
     path_tracer:         str | None  = default("GEOMETRY", "path_tracer")
+    obs_rh:              float | None = default("GEOMETRY", "obs_rh")
+    obs_log:             Path | None = default("GEOMETRY", "obs_log")
+    lat:                 float | None = default("GEOMETRY", "lat")
+    lon:                 float | None = default("GEOMETRY", "lon")
+    obs_height:          float | None = default("GEOMETRY", "obs_height")
 
 
 @dataclass(frozen=True)
@@ -209,16 +230,20 @@ class EmissionGeometry:
         Site position [deg]: ``lat`` for gravity with any ``sounding``,
         ``lon`` too with ``sounding : auto``.
     sounding : str or None
-        Adjust ``atm_path`` to the day: a sounding file, ``'auto'`` (download
-        the nearest) or ``'surface'`` (``obs_temp``, ``obs_rh``,
-        ``obs_pres``); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path`` as
-        it is.  Applied by :func:`plumeIR.series.prepare.prepare_run`, which
+        A sounding merged into ``atm_path``: a file, or ``'auto'`` (download
+        the nearest); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path``
+        alone.  Applied by :func:`plumeIR.series.prepare.prepare_run`, which
         replaces ``atm_path`` with the profile built.
     sounding_max_km, sounding_max_hours : float
         ``sounding : auto``: farthest station [km] and launch [h] accepted.
     obs_temp, obs_rh, obs_pres : float or None
-        ``sounding : surface``: temperature [K], relative humidity over water
-        [%] and pressure [hPa] at the observer; each optional.
+        Measured at the observer: temperature [K], relative humidity over
+        water [%] and pressure [hPa], each optional (or the median of
+        ``obs_log``'s column).  The profile is always moved to them at
+        ``obs_height``, whatever its source.
+    obs_log : Path or None
+        Readings at the observer over the series
+        (:mod:`plumeIR.atmosphere.observer`).
     fit_plume_temp : bool
         Fit ``plume_temp`` as a free parameter.  Default False — see above.
     fit_dt_prox : bool
@@ -272,6 +297,7 @@ class EmissionGeometry:
     sounding_max_km: float = default("GEOMETRY", "sounding_max_km")
     sounding_max_hours: float = default("GEOMETRY", "sounding_max_hours")
     obs_pres:        float | None = default("GEOMETRY", "obs_pres")
+    obs_log:         Path | None = default("GEOMETRY", "obs_log")
     fit_plume_temp:  bool  = default("GEOMETRY", "fit_plume_temp")
     fit_dt_prox:     bool  = default("GEOMETRY", "fit_dt_prox")
     dt_prox:         float = default("GEOMETRY", "dt_prox")
@@ -398,16 +424,20 @@ class SolarGeometry:
         Plume temperature [K].  ``None`` → read from the profile at
         ``plume_height`` (near thermal equilibrium for occultation).
     sounding : str or None
-        Adjust ``atm_path`` to the day: a sounding file, ``'auto'`` (download
-        the nearest) or ``'surface'`` (``obs_temp``, ``obs_rh``,
-        ``obs_pres``); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path`` as
-        it is.  Applied by :func:`plumeIR.series.prepare.prepare_run`, which
+        A sounding merged into ``atm_path``: a file, or ``'auto'`` (download
+        the nearest); :mod:`plumeIR.atmosphere`.  ``None``: ``atm_path``
+        alone.  Applied by :func:`plumeIR.series.prepare.prepare_run`, which
         replaces ``atm_path`` with the profile built.
     sounding_max_km, sounding_max_hours : float
         ``sounding : auto``: farthest station [km] and launch [h] accepted.
     obs_temp, obs_rh, obs_pres : float or None
-        ``sounding : surface``: temperature [K], relative humidity over water
-        [%] and pressure [hPa] at the observer; each optional.
+        Measured at the observer: temperature [K], relative humidity over
+        water [%] and pressure [hPa], each optional (or the median of
+        ``obs_log``'s column).  The profile is always moved to them at
+        ``obs_height``, whatever its source.
+    obs_log : Path or None
+        Readings at the observer over the series
+        (:mod:`plumeIR.atmosphere.observer`).
     """
     obs_height:      float
     atm_path:        Path
@@ -430,6 +460,7 @@ class SolarGeometry:
     obs_pres:        float | None = default("GEOMETRY", "obs_pres")
     obs_temp:        float | None = default("GEOMETRY", "obs_temp")
     obs_rh:          float | None = default("GEOMETRY", "obs_rh")
+    obs_log:         Path | None = default("GEOMETRY", "obs_log")
 
 
 # =============================================================================
@@ -469,9 +500,6 @@ class Retrieval:
         Whether the ambient part (``{GAS}_atm``) of a dual gas is fitted:
         True, False (held at the a priori), or the gases whose part is fitted.
         Default True in layer, False in solar.
-    use_babs_aero : bool
-        Use absorption optical depth (Babs) rather than extinction (Bext)
-        for aerosol species.
     fit_fov : bool
         Fit the instrument FOV as a free parameter.
     stage_fov : bool
@@ -510,7 +538,6 @@ class Retrieval:
     fit_r0:           bool | tuple[str, ...] = default("RETRIEVAL", "fit_r0")
     fit_wt:           bool | tuple[str, ...] = default("RETRIEVAL", "fit_wt")  # adds wt_{SPECIES} as a free parameter
     fit_dual_atm:     bool | tuple[str, ...] = default("RETRIEVAL", "fit_dual_atm")
-    use_babs_aero:        bool  = default("RETRIEVAL", "use_babs_aero")
 
     fit_fov:          bool  = default("RETRIEVAL", "fit_fov")
     stage_fov:        bool  = default("RETRIEVAL", "stage_fov")
@@ -722,8 +749,6 @@ class PlotConfig:
         Ambient VMR [ppmv] per gas (``background_<gas>`` keys), overriding the
         typical values in ``standards.BACKGROUND_VMR``.  Shown on ratio panels
         as the column the ambient air alone would give (layer geometry only).
-    rh : float or None
-        Relative humidity at collection [%], for the H2O background.
     color_by : str or None
         Colour of the ratio panels' points: a quantity's name
         (``plumeIR.quantities``) or ``species``; one fixed colour when ``None``.
@@ -732,5 +757,4 @@ class PlotConfig:
     scroll:     int = default("PLOT", "scroll")
     regression: str = default("PLOT", "regression")
     background: dict[str, float] = field(default_factory=dict)
-    rh:         float | None = default("PLOT", "rh")
     color_by:   str | None = default("PLOT", "color_by")

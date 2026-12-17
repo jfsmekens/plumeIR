@@ -10,6 +10,7 @@ Run with:  pytest test/test_series.py -v
 
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
 
@@ -133,6 +134,68 @@ class TestRun:
         folder = _folder(tmp_path / "out")
         assert (folder / "summary.txt").is_file()
         assert load_results(folder).n_received == 3
+
+
+class _Records(logging.Handler):
+    """Collects the records that reach it (a script's own handler)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.fixture
+def root_at_info():
+    """As ``logging.basicConfig(level=logging.INFO)``: a root handler at NOTSET."""
+    root = logging.getLogger()
+    caught, level = _Records(), root.level
+    root.addHandler(caught)
+    root.setLevel(logging.INFO)
+    yield caught
+    root.removeHandler(caught)
+    root.setLevel(level)
+
+
+class TestRunLogging:
+    """A run's log file takes DEBUG; the caller's own handlers do not."""
+
+    def test_caller_handlers_see_info_not_debug(self, root_at_info, tmp_path):
+        log_file = _Records()
+        previous = series_run.attach_log_handler(log_file, logging.DEBUG, "%(message)s")
+        try:
+            lg = logging.getLogger("plumeIR.series.run")
+            lg.debug("detail")
+            lg.info("milestone")
+        finally:
+            series_run.detach_log_handler(log_file, previous)
+        assert [r.getMessage() for r in log_file.records] == ["detail", "milestone"]
+        assert [r.getMessage() for r in root_at_info.records] == ["milestone"]
+
+    def test_detach_restores_level_and_propagation(self, root_at_info):
+        lg = logging.getLogger("plumeIR")
+        state = (lg.level, lg.propagate, list(lg.handlers))
+        outer, inner = _Records(), _Records()
+        p_outer = series_run.attach_log_handler(outer, logging.INFO, "%(message)s")
+        p_inner = series_run.attach_log_handler(inner, logging.DEBUG, "%(message)s")
+        logging.getLogger("plumeIR.x").debug("nested")
+        series_run.detach_log_handler(inner, p_inner)
+        series_run.detach_log_handler(outer, p_outer)
+        assert (lg.level, lg.propagate, list(lg.handlers)) == state
+        assert [r.getMessage() for r in inner.records] == ["nested"]
+        assert outer.records == [] and root_at_info.records == []
+        logging.getLogger("plumeIR.x").info("after")
+        assert [r.getMessage() for r in root_at_info.records] == ["after"]
+
+    def test_a_run_sends_no_debug_to_the_caller(self, root_at_info, tmp_path, patched):
+        series_run.run(_ini(tmp_path), output_dir=tmp_path / "out")
+        run_log = (_folder(tmp_path / "out") / "run.log").read_text(encoding="utf-8")
+        assert "DEBUG" in run_log
+        levels = {r.levelno for r in root_at_info.records
+                  if r.name.startswith(series_run.LOGGERS)}
+        assert levels and min(levels) >= logging.INFO
 
 
 class TestLoadResults:

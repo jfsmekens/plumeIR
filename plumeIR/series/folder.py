@@ -156,7 +156,10 @@ def observation_table(spectra: Iterable) -> "pd.DataFrame":
     ``sun_partial`` (part of the sun out of view), ``sun_below_min`` (only
     where such spectra were fitted) and ``airmass_plane``
     (``1/sin(sun_elev)``, for reference: each gas's own airmass, from its
-    slant table, is in the long table).
+    slant table, is in the long table); in every geometry, ``obs_temp``,
+    ``obs_pres``, ``obs_rh`` where measured: the values each spectrum used,
+    from ``obs_log`` at its time or the single values
+    (:func:`plumeIR.atmosphere.observer.readings_table`).
 
     Parameters
     ----------
@@ -174,10 +177,14 @@ def observation_table(spectra: Iterable) -> "pd.DataFrame":
     rows = []
     for s in spectra:
         t, sun = getattr(s, "time_utc", None), getattr(s, "sun", None)
-        if t is None and sun is None:
+        obs = getattr(s, "observer", None)
+        if t is None and sun is None and obs is None:
             continue
         row = {COL_SPECTRUM: spectrum_id(s),
                "time_utc": t.isoformat() if t is not None else None}
+        if obs is not None:
+            row.update({f"obs_{q}": obs.value(q) for q in ("temp", "pres", "rh")
+                        if obs.value(q) is not None})
         if sun is not None:
             row.update(sun_elev=sun.elevation, sun_az=sun.azimuth,
                        sun_sigma_elev=sun.sigma_elev,
@@ -194,6 +201,8 @@ def observation_table(spectra: Iterable) -> "pd.DataFrame":
               and table[c].isna().all()]
     if "sun_below_min" in table and not table["sun_below_min"].any():
         unused.append("sun_below_min")
+    if "time_utc" in table and table["time_utc"].isna().all():
+        unused.append("time_utc")
     return table.drop(columns=unused)
 
 

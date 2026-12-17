@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 
-__version__ = "3.0.0rc8"
+__version__ = "3.0.0rc9"
 __author__ = "J.-F. Smekens"
 
 logging.getLogger("plumeIR").addHandler(logging.NullHandler())

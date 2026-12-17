@@ -208,6 +208,7 @@ From Python, `run(config, analyse=True)` writes the tables and the summary
 | `plumeIR plot RESULTS_FOLDER ...` | `cli/plot.py`: `series/folder::read_results_folder`, `quantities::QuantityTable`, `selection::select_spectra`, `plotting/scatter.py`, `plotting/series.py` |
 | `plumeIR sun CONFIG` | `cli/sun.py` → `series/sun_check::check_solar_config`: `series/prepare::prepare_spectra` and the sun per spectrum, no references, no fits |
 | `plumeIR sounding ...` | `cli/sounding.py` → `atmosphere::find_sounding`, `merge_sounding` |
+| `plumeIR example-data ...` | `cli/example_data.py` → `example_data::fetch_example_data` |
 
 ### 2.8 From Python
 
@@ -327,6 +328,7 @@ here.
 | `regression.py` | straight line with errors in both coordinates, York et al. (2004): `york_fit`, `york_fit_grouped`; the gas-ratio lines `fit_ratio` (ODR, the default, solved by `york_fit`; Siegel; Theil-Sen), `RatioFit`, `REGRESSION_NAMES` |
 | `exceptions.py` | `PlumeIRError` and its subclasses: `ConfigError`, `ReferenceComputationError`, `SpectrumIOError`, `FitError`, `ResultsFolderError` |
 | `rfm_setup.py` | the RFM start-up check (`require_rfm`) |
+| `example_data.py` | the example datasets (`DATASETS`: release asset, SHA-256, folder) and `fetch_example_data`, which downloads, checks and unpacks one |
 | `provenance.py` | installed versions and git commits of plumeIR, rfmwrapper and mieEODG, for `summary.txt` |
 
 **`series/`** — running a series and its results; no matplotlib
@@ -352,6 +354,7 @@ here.
 | `cli/plot.py` | `plumeIR plot`: plots of a finished series |
 | `cli/sun.py` | `plumeIR sun`: prints `series/sun_check::check_solar_config` |
 | `cli/sounding.py` | `plumeIR sounding`: fetch (and merge) the sounding a run would use |
+| `cli/example_data.py` | `plumeIR example-data`: list or fetch the example datasets |
 
 **`config/`** — the config file, from text to objects
 
@@ -411,14 +414,15 @@ here.
 | `reference/aero_lut.py` | `AerosolLUT`: extinction and absorption tables over size (and composition), from mieEODG, cached |
 | `reference/atm_lut.py` | `AtmLayerLUT`: radiance, optical depth and effective temperature of one atmospheric layer over H2O scaling (emission) |
 
-**`atmosphere/`** — the profile adjusted to the day (`*GEOMETRY sounding`)
+**`atmosphere/`** — the profile adjusted to the day (`*GEOMETRY sounding`) and to the measurements at the observer (`obs_*`, `obs_log`)
 
 | Module | Holds |
 |---|---|
 | `atmosphere/__init__.py` | `prepare_profile` (called by `prepare_run`: builds the profile, replaces `atm_path`), `ProfileRecord` for `summary.txt`, `series_time` |
 | `atmosphere/sounding.py` | `Sounding`; `read_sounding` for the University of Wyoming CSV and text list; H2O from the dew point |
-| `atmosphere/profile.py` | hydrostatic heights (virtual temperature, normal gravity); `merge_sounding`, `adjust_to_surface`, `extend_to`; `write_profile` (content-hashed `.atm`) |
-| `atmosphere/column.py` | `dry_air_column`: the dry-air column above the observer for Xgas (`obs_pres` or the profile, mass-weighted gravity) |
+| `atmosphere/profile.py` | hydrostatic heights (virtual temperature, normal gravity); `merge_sounding`, `adjust_to_observer`, `extend_to`; `write_profile` (content-hashed `.atm`) |
+| `atmosphere/column.py` | `dry_air_column`: the dry-air column above the observer for Xgas (`obs_pres` or the profile, mass-weighted gravity; per spectrum from a logged pressure) |
+| `atmosphere/observer.py` | the measurements at the observer: `read_observer_log` (`obs_log`), `resolve_observer` (single value or the log's median, for the builder), `observe` (each spectrum's `ObserverReading`), `readings_table` (the `obs_*` columns of `results_wide.csv`), `summary_lines` (source, spread, the opaque-band check) |
 | `atmosphere/fetch.py` | `find_sounding`: the archive's list of launches, nearest station and time, retries, download cache |
 
 **`forward/`** — parameters to model spectrum
@@ -546,7 +550,7 @@ bottom up for the order in which the parts build on each other.
 
 | Part | Imports |
 |---|---|
-| `cli` (the client; `__main__` only calls it) | `layouts`, `series`, `analysis`, `plotting`, `quantities`, `selection`, `labels`, `config`, `preprocess`, `retrieval`, `regression`, `atmosphere` (`plumeIR sounding`) |
+| `cli` (the client; `__main__` only calls it) | `layouts`, `series`, `analysis`, `plotting`, `quantities`, `selection`, `labels`, `config`, `preprocess`, `retrieval`, `regression`, `atmosphere` (`plumeIR sounding`), `example_data` |
 | `layouts` (canvas, inspector, analysis overview) | `plotting`, `series`, `analysis`, `quantities`, `selection`, `labels`, `config`, `spectra`, `constants` |
 | `plotting` | `series`, `analysis`, `quantities`, `selection`, `labels`, `retrieval`, `preprocess`, `spectra`, `config`, `regression`, `physics`, `units`, `constants` |
 | `series` and `analysis` (one layer) | each other; `path_tracer`, `quantities`, `preprocess`, `reference`, `retrieval`, `spectra`, `config`, `atmosphere`, `ephemeris`, `regression`, `standards`, `units`, `constants`, `species`, `provenance`, `rfm_setup` |
@@ -559,6 +563,7 @@ bottom up for the order in which the parts build on each other.
 | `config` | `parameters`, `standards`, `units`, `constants`, `species` |
 | `spectra` | `constants` |
 | `rfm_setup` | `exceptions` |
+| `example_data` | `exceptions` |
 | `units` | `constants` |
 | `constants` | `species` |
 | leaves | `species`, `standards`, `physics`, `regression`, `exceptions`, `provenance`, `parameters` |

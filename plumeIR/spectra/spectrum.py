@@ -281,6 +281,11 @@ class Spectrum:
     sun : SunObservation or None
         Solar geometry of this spectrum (solar runs only), set before the
         fits by :func:`plumeIR.preprocess.sun.observe_sun`.
+    observer : ObserverReading or None
+        The air at the observer when this spectrum was measured (``*GEOMETRY
+        obs_*`` / ``obs_log``), set before the fits by
+        :func:`plumeIR.atmosphere.observer.observe`; None when nothing is
+        measured.
     """
     x:            np.ndarray
     y:            np.ndarray
@@ -296,6 +301,7 @@ class Spectrum:
     duration_s:   float | None = None
     time_utc:     datetime | None = None
     sun:          SunObservation | None = None
+    observer:     object | None = None
 
     def __post_init__(self) -> None:
         # Ensure ascending spectral axis

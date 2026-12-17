@@ -14,6 +14,7 @@ Run with:  pytest test/test_plotting.py -v
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -220,13 +221,14 @@ class TestPlotConfig:
         plot = "*PLOT\nratios : HCl:SO2\nbackground_CO2 : 415\nbackground_ch4 : 1.95\nrh : 60"
         cfg = build_from_raw(read_config(_ini(tmp_path, plot)), base_dir=tmp_path)
         assert cfg["plot"].background == {"CO2": 415.0, "CH4": 1.95}
-        assert cfg["plot"].rh == 60.0
+        # *PLOT rh is the humidity measured at the instrument (DEFER-31)
+        assert cfg["geometry"].obs_rh == 60.0
 
     @pytest.mark.parametrize("plot, message", [
         ("background_XYZ : 1", "unknown gas"),
         ("background_CO2 : -1", "VMR in ppmv"),
-        ("rh : 0", "relative humidity"),
-        ("rh : 120", "relative humidity"),
+        ("rh : 0", "obs_rh"),
+        ("rh : 120", "obs_rh"),
     ])
     def test_invalid_background_inputs(self, tmp_path, plot, message):
         with pytest.raises(ConfigError, match=message):
@@ -247,6 +249,7 @@ class TestPlotConfig:
         monkeypatch.setattr(pipeline, "load_spectra", lambda data: ["S0"])
         monkeypatch.setattr(pipeline, "preprocess_spectra", lambda s, g, d, p: s)
         monkeypatch.setattr(pipeline, "resolve_instrument_ils", lambda r, s: r)
+        monkeypatch.setattr(pipeline, "observe", lambda s, g: list(s))
         assert pipeline.prepare_run(cfg).plot.ratios == (("HCl", "SO2"),)
 
 
@@ -362,8 +365,9 @@ class TestRunState:
         from plumeIR.config.objects import EmissionGeometry
         from plumeIR.units import rh_to_vmr, vmr_to_scd
         geom = _setup().geometry
-        state = SeriesResults(["SO2", "CO2", "H2O", "HCl"], geometry=geom,
-                         background={"CO2": 415.0}, rh=50.0)
+        state = SeriesResults(["SO2", "CO2", "H2O", "HCl"],
+                              geometry=replace(geom, obs_rh=50.0),
+                              background={"CO2": 415.0})
         expected = vmr_to_scd(415.0, geom.pathlength, temp=geom.atm_temp,
                               pres=geom.atm_pres)
         assert state.background_column("CO2") == pytest.approx(expected, rel=1e-12)

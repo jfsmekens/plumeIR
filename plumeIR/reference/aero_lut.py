@@ -33,6 +33,7 @@ from plumeIR import species as _species
 from plumeIR.constants import H2SO4_AQ
 from plumeIR.standards import (
     AERO_R0_NODES as _R0_NODES_UM,
+    AERO_SIZE_SPREAD,
     H2SO4_R0_NODES as _H2SO4_R0_NODES_UM,
     H2SO4_WT_NODES as _H2SO4_WT_NODES,
     H2SO4_TEMP_K as _H2SO4_TEMP_K,
@@ -358,7 +359,7 @@ class AerosolLUT:
         r0_nodes_um:     np.ndarray,
         ref_mass_g_m2:   float,
         with_absorption: bool = False,
-        dist_sigma:      float = 1.5,
+        dist_sigma:      float = AERO_SIZE_SPREAD,
         cache_dir:       str | Path | None = None,
         recompute:       bool = False,
     ) -> AerosolLUT:
@@ -449,7 +450,7 @@ class AerosolLUT:
         temp_k:          float       = _H2SO4_TEMP_K,
         ref_mass_g_m2:   float       = 1e-3,
         with_absorption: bool        = False,
-        dist_sigma:      float       = 1.5,
+        dist_sigma:      float       = AERO_SIZE_SPREAD,
         max_workers:     int         = 4,
         cache_dir:       str | Path | None = None,
         recompute:       bool        = False,

@@ -1,6 +1,6 @@
 """
-Atmosphere profiles for RFM: a climatology adjusted to a sounding or to
-surface observations, with hydrostatic heights.
+Atmosphere profiles for RFM: a climatology merged with a sounding and moved
+to the measurements at the observer, with hydrostatic heights.
 
 A profile is the dict of :func:`rfmwrapper.readAtm`: ``HGT`` [km], ``PRE``
 [hPa], ``TEM`` [K] and one entry per gas [ppmv], levels from the bottom up.
@@ -16,7 +16,8 @@ layer-mean ``T_v`` taken as the logarithmic mean (exact for T linear in z).
 Rebuilding the FASCOD profiles from their own surface reproduces their
 heights to 1-31 m up to 50 km.
 
-Two builders:
+Two steps, the second applied to whatever the first gives (a merged
+sounding, or the climatology alone):
 
 :func:`merge_sounding`
     Sounding temperature on the sounding's levels (thinned to a minimum
@@ -26,11 +27,21 @@ Two builders:
     the climatology, with the offset at the join (temperature difference,
     log H2O ratio) tapering linearly to zero over ``blend_km``.  Other gases
     from the climatology, interpolated in ln p.
-:func:`adjust_to_surface`
-    The climatology moved to observations at the observer: pressures scaled
-    to ``pres``; a temperature offset at the observer tapering linearly to
-    zero at the climatology's tropopause; H2O scaled to the relative humidity
-    ``rh`` at the observer, tapering to no change ``boundary_km`` above it.
+:func:`adjust_to_observer`
+    The profile moved to the measurements at the observer (``*GEOMETRY
+    obs_temp``, ``obs_pres``, ``obs_rh``; DEFER-31, 2026-12-16), each offset
+    taken against the profile at ``obs_height`` (never a station's surface
+    value): pressures scaled to ``pres`` over the whole column; H2O scaled to
+    the relative humidity ``rh``, tapering linearly to no change
+    ``boundary_km`` above the observer; a temperature offset tapering
+    linearly to zero ``boundary_km`` above the observer over a sounding (the
+    sounding measured the air aloft, and the gap at the ground is the
+    boundary layer: time of day, station distance and height), or at the
+    tropopause over the climatology alone (which knows nothing of the day).
+    ``boundary_km`` is counted from the observer, not from sea level: an
+    Etna summit observer at 3.4 km tapers to 5.4 km.  An entry far from the
+    profile is applied, with a warning (:data:`TEMP_WARN_K`,
+    :data:`PRES_WARN_HPA`).
 """
 
 from __future__ import annotations
@@ -55,8 +66,18 @@ R_EARTH = 6371.0e3             # m
 MIN_SPACING_KM = 0.05
 #: Default depth over which an offset at a join tapers to zero [km].
 BLEND_KM = 2.0
-#: Default depth of the surface-humidity adjustment [km].
+#: Depth above the observer over which the humidity offset, and over a
+#: sounding the temperature offset, tapers to none [km].
 BOUNDARY_KM = 2.0
+#: An observer temperature this far from the profile at ``obs_height`` is
+#: warned of [K] (a sunlit summit thermometer reads warm).  Applied either way.
+TEMP_WARN_K = 5.0
+#: An observer pressure this far from the profile at ``obs_height`` is warned
+#: of [hPa]: after the hydrostatic rebuild that points to a wrong
+#: ``obs_height`` or barometer.  Applied either way.
+PRES_WARN_HPA = 5.0
+#: How the temperature offset tapers: over a sounding, or the climatology.
+TEMP_TAPERS = ("boundary", "tropopause")
 #: Lapse rate used to extend a profile down to the observer [K/km].
 EXTEND_LAPSE = 6.5
 
@@ -390,70 +411,116 @@ def merge_sounding(clim: dict, snd: Sounding, lat: float, *,
     return _ordered(atm, clim), info
 
 
-def adjust_to_surface(clim: dict, obs_height: float, lat: float, *,
-                      temp: float | None = None, rh: float | None = None,
-                      pres: float | None = None,
-                      boundary_km: float = BOUNDARY_KM) -> tuple[dict, dict]:
+def adjust_to_observer(atm: dict, obs_height: float, lat: float, *,
+                       temp: float | None = None, rh: float | None = None,
+                       pres: float | None = None, temp_taper: str = "tropopause",
+                       boundary_km: float = BOUNDARY_KM) -> tuple[dict, dict]:
     """
-    Adjust a climatology to observations at the observer.
+    Move a profile to the measurements at the observer.
 
     Parameters
     ----------
-    clim : dict
-        Climatology profile.
+    atm : dict
+        The profile: a merged sounding, extended down to the observer
+        (:func:`extend_to`), or the climatology alone.
     obs_height : float
         Observer height [km]; a level is inserted there if absent.
     lat : float
         Latitude [degrees].
     temp : float or None
-        Air temperature at the observer [K].
+        Air temperature measured at the observer [K].
     rh : float or None
-        Relative humidity over water at the observer [%].
+        Relative humidity over water measured at the observer [%].
     pres : float or None
-        Pressure at the observer [hPa].
+        Pressure measured at the observer [hPa].
+    temp_taper : str
+        ``'boundary'`` (over a sounding): the temperature offset tapers to
+        zero ``boundary_km`` above the observer; ``'tropopause'`` (the
+        climatology alone): at the profile's tropopause.
     boundary_km : float
-        Depth over which the humidity scaling tapers to none.
+        Depth above the observer over which the humidity offset, and with
+        ``'boundary'`` the temperature offset, taper to none.
 
     Returns
     -------
     atm : dict
-        Adjusted profile, heights rebuilt hydrostatically from the observer.
+        Adjusted profile, heights rebuilt hydrostatically from the observer;
+        the input itself when nothing is measured.
     info : dict
-        ``dT`` [K], ``h2o_factor``, ``pres_factor``, ``z_tropopause`` [km].
+        ``dT`` [K], ``h2o_factor``, ``pres_factor``, ``z_taper_T`` [km] (where
+        the temperature offset reaches zero), and the profile's own values at
+        the observer before the adjustment, ``T_profile`` [K], ``p_profile``
+        [hPa], ``rh_profile`` [%].  Empty when nothing is measured.
+
+    Raises
+    ------
+    SoundingError
+        With ``'tropopause'``, if the observer is above the tropopause.
+    ValueError
+        For an unknown ``temp_taper``.
     """
-    atm = _with_level(clim, obs_height)
+    if temp_taper not in TEMP_TAPERS:
+        raise ValueError(f"temp_taper {temp_taper!r}: expected one of {TEMP_TAPERS}")
+    if temp is None and rh is None and pres is None:
+        return atm, {}
+    atm = _with_level(atm, obs_height)
     z = np.asarray(atm["HGT"], float)
     p = np.asarray(atm["PRE"], float)
     t = np.asarray(atm["TEM"], float)
     h = np.asarray(atm["H2O"], float)
     i_obs = int(np.argmin(np.abs(z - obs_height)))
+    t_prof, p_prof = float(t[i_obs]), float(p[i_obs])
+    rh_prof = float(100.0 * h[i_obs] * 1e-6 * p_prof
+                    / saturation_vapour_pressure(t_prof - 273.15))
+    _warn_divergence(temp, pres, t_prof, p_prof, obs_height)
 
-    f_p = 1.0 if pres is None else pres / p[i_obs]
+    f_p = 1.0 if pres is None else pres / p_prof
     p = p * f_p
 
-    z_trop = tropopause_height(z, t)
-    dT = 0.0 if temp is None else temp - t[i_obs]
-    if z_trop <= obs_height:
-        raise SoundingError(f"Observer at {obs_height} km is above the tropopause "
-                            f"({z_trop:.1f} km) of the climatology")
-    t = t + dT * np.clip((z_trop - z) / (z_trop - obs_height), 0.0, 1.0)
+    dT = 0.0 if temp is None else temp - t_prof
+    if temp_taper == "tropopause":
+        z_end = tropopause_height(z, t)
+        if z_end <= obs_height:
+            raise SoundingError(f"Observer at {obs_height} km is above the tropopause "
+                                f"({z_end:.1f} km) of the climatology")
+        t = t + dT * np.clip((z_end - z) / (z_end - obs_height), 0.0, 1.0)
+    else:
+        z_end = obs_height + boundary_km
+        t = t + dT * _taper(z, obs_height, boundary_km)
 
     f_h = 1.0
     if rh is not None:
         e_sat = saturation_vapour_pressure(t[i_obs] - 273.15)
-        rh_clim = 100.0 * h[i_obs] * 1e-6 * p[i_obs] / e_sat
-        f_h = rh / rh_clim
+        rh_now = 100.0 * h[i_obs] * 1e-6 * p[i_obs] / e_sat
+        f_h = rh / rh_now
     h = h * (1.0 + (f_h - 1.0) * _taper(z, obs_height, boundary_km))
 
     out = dict(atm)
     out.update(PRE=p, TEM=t, H2O=h)
     out["HGT"] = hypsometric_heights(p, t, h, lat, i_obs, obs_height)
     info = {"dT": float(dT), "h2o_factor": float(f_h), "pres_factor": float(f_p),
-            "z_tropopause": float(z_trop)}
-    logger.info("Profile: climatology adjusted at the observer: %+.1f K "
-                "(tapering to the tropopause at %.1f km), H2O x%.2f over %.1f km, "
-                "pressure x%.4f", dT, z_trop, f_h, boundary_km, f_p)
+            "z_taper_T": float(z_end), "T_profile": t_prof, "p_profile": p_prof,
+            "rh_profile": rh_prof}
+    logger.info("Profile moved to the observer at %.3f km: %+.2f K (tapering to %.1f km, "
+                "%s), H2O x%.3f over %.1f km, pressure x%.5f", obs_height, dT, z_end,
+                "over the sounding" if temp_taper == "boundary" else "the tropopause",
+                f_h, boundary_km, f_p)
     return out, info
+
+
+def _warn_divergence(temp: float | None, pres: float | None, t_prof: float,
+                     p_prof: float, obs_height: float) -> None:
+    """Warn of an entry far from the profile at the observer (applied either way)."""
+    if temp is not None and abs(temp - t_prof) > TEMP_WARN_K:
+        logger.warning(
+            "obs_temp %.2f K is %+.1f K from the profile at obs_height %.3f km "
+            "(%.2f K); applied. A sunlit thermometer reads warm",
+            temp, temp - t_prof, obs_height, t_prof)
+    if pres is not None and abs(pres - p_prof) > PRES_WARN_HPA:
+        logger.warning(
+            "obs_pres %.2f hPa is %+.1f hPa from the profile at obs_height %.3f km "
+            "(%.2f hPa); applied. Check obs_height and the barometer",
+            pres, pres - p_prof, obs_height, p_prof)
 
 
 def extend_to(atm: dict, obs_height: float, lat: float) -> dict:

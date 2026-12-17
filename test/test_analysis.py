@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import datetime, timedelta
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -120,9 +121,10 @@ class TestTable:
         from plumeIR.series.results import SeriesResults
         from plumeIR.units import molec_cm2_to_g_m2
         bg = {"CO2": 415.0, "CO": 0.12}
-        state = SeriesResults(["SO2", "CO2", "CO", "H2O", "HCl"], geometry=GEOM, background=bg, rh=60.0)
+        wet = replace(GEOM, obs_rh=60.0)
+        state = SeriesResults(["SO2", "CO2", "CO", "H2O", "HCl"], geometry=wet, background=bg)
         for gas in ("CO2", "CO", "H2O", "HCl", "SO2", "N2O"):
-            ours = ambient_column(gas, GEOM, state.background_vmr, 60.0)
+            ours = ambient_column(gas, wet, state.background_vmr)
             theirs = state.background_column(gas)
             assert (np.isnan(ours) and np.isnan(theirs)) or theirs == ours, gas
         assert state.background_column("CO2", mass=True) == pytest.approx(

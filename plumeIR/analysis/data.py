@@ -29,7 +29,7 @@ Background, chosen per gas by class, overridable:
 
 Defaults by class (developer, 2026-11-16): layer, ``ambient`` for gases
 with a background VMR (``standards.BACKGROUND_VMR``, ``*PLOT
-background_<gas>``, H2O with ``*PLOT rh``), ``zero`` otherwise and for the
+background_<gas>``, H2O from ``*GEOMETRY obs_rh``), ``zero`` otherwise and for the
 plume part of a dual gas; emission, ``zero``; solar, ``zero`` for a plume
 part (a plume gas's slant column, or the plume part of a dual gas, has no
 ambient air in it) and ``none`` for an ambient gas (a total column; its
@@ -92,7 +92,8 @@ def ambient_column(species: str, geometry, background_vmr: dict | None = None,
     Column the ambient air alone gives for ``species`` [molec cm⁻²], or NaN.
 
     The background VMR (``background_vmr``, else ``standards.BACKGROUND_VMR``;
-    H2O from ``rh``) over the layer path at the ambient pressure and
+    H2O from ``rh``, else the humidity measured at the observer,
+    ``geometry.obs_rh``) over the layer path at the ambient pressure and
     temperature.  NaN for aerosols, gases without a VMR, and outside the
     layer geometry (no single path).
 
@@ -103,10 +104,12 @@ def ambient_column(species: str, geometry, background_vmr: dict | None = None,
     background_vmr : dict or None
         ``*PLOT background_<gas>`` values [ppmv], over the standard ones.
     rh : float or None
-        Relative humidity [%] for H2O.
+        Relative humidity [%] for H2O; ``geometry.obs_rh`` if None.
     """
     if not isinstance(geometry, LayerGeometry) or species in POSSIBLE_AEROSOLS:
         return np.nan
+    if rh is None:
+        rh = geometry.obs_rh
     vmrs = {**BACKGROUND_VMR, **(background_vmr or {})}
     if species == "H2O" and "H2O" not in vmrs:
         if rh is None:
@@ -412,7 +415,7 @@ def composition_table(
     config : dict
         The run's typed config objects (``prepare_run``'s setup as a dict, or
         ``load_results(...).config``): ``'geometry'``, ``'windows'`` (sequence or
-        dict of ``FitWindowConfig``) and ``'plot'`` (background VMRs, rh).
+        dict of ``FitWindowConfig``) and ``'plot'`` (background VMRs; H2O from the geometry's ``obs_rh``).
     series : str
         Label of this series (e.g. the results folder's name).
     background : dict or None
@@ -449,7 +452,7 @@ def composition_table(
     windows = list(windows.values()) if isinstance(windows, dict) else list(windows)
     plot = config.get("plot")
     bg_vmr = getattr(plot, "background", None) or {}
-    rh = getattr(plot, "rh", None)
+    rh = None                         # the geometry's obs_rh (ambient_column)
     dual = {g for w in windows for g in w.dual_gases if g in w.targets}
     plume_parts = {g for w in windows for g in w.plume_gases if g in w.targets}
 

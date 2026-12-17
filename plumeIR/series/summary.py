@@ -16,9 +16,13 @@ from plumeIR.series.folder import RunInfo
 from plumeIR.series.names import FITS_NAME, LONG_NAME, PREP_NAME, WIDE_NAME
 
 def _profile_lines(setup) -> list[str]:
-    """The profile built from a sounding or surface data, if any."""
+    """The site and observer measurements, and the profile built, if any."""
+    from plumeIR.atmosphere.observer import summary_lines as observer_lines
+    report = getattr(setup, "preprocess_report", None)
+    table = report.table if report is not None and report.measured else None
+    lines = observer_lines(setup.geometry, setup.spectra, table)
     record = getattr(setup, "profile", None)
-    return record.summary_lines() if record is not None else []
+    return lines + (record.summary_lines() if record is not None else [])
 
 
 def _solar_lines(setup) -> list[str]:

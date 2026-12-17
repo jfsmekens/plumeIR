@@ -55,7 +55,7 @@ from plumeIR.standards import (
     AERO_R0_NODES, H2SO4_R0_NODES, H2SO4_WT_NODES,
     EMISSION_DISTAL_GASES, DISTAL_GAS_SC_BOUNDS, SOLAR_STRENGTH_BOUNDS,
 )
-from plumeIR.units import vmr_to_scd
+from plumeIR.units import rh_to_vmr, vmr_to_scd
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +184,7 @@ def build_from_raw(raw: dict, base_dir: str | Path | None = None, *,
 
     data     = build_data_config(raw.get("DATA", {}))
     model    = build_model(raw["MODEL"])
-    geometry = resolve_plume_temp(build_geometry(raw["GEOMETRY"]))
+    geometry = resolve_plume_temp(build_geometry(raw["GEOMETRY"], check_files=check_files))
     gtype    = _geometry_type(raw["GEOMETRY"])
     retrieval = build_retrieval(raw["RETRIEVAL"], gtype)
     preprocess = build_preprocess(raw.get("PREPROCESS", {}), gtype)
@@ -402,13 +402,56 @@ def _geometry_type(raw: dict) -> GeometryType:
 
 def build_geometry(
     raw: dict,
+    *,
+    check_files: bool = True,
 ) -> LayerGeometry | EmissionGeometry | SolarGeometry:
-    """Build the appropriate geometry dataclass from the raw *GEOMETRY dict."""
+    """
+    Build the appropriate geometry dataclass from the raw *GEOMETRY dict.
+
+    The observer measurements (``obs_temp``, ``obs_pres``, ``obs_rh``) are
+    the single values, or the median of ``obs_log``'s column
+    (:func:`plumeIR.atmosphere.observer.resolve_observer`, which reads the
+    log).  The layer geometry takes temperature and pressure as its path's
+    ``atm_temp`` and ``atm_pres`` (internal names, kept for the parameter and
+    the gas tables), and ``plume_pres`` from the pressure unless set.
+
+    Parameters
+    ----------
+    raw : dict
+        The validated ``*GEOMETRY`` section.
+    check_files : bool
+        False when reopening a finished series' config: an unreadable
+        ``obs_log`` then gives NaN instead of an error.
+
+    Raises
+    ------
+    ConfigError
+        For an unknown type, a quantity both single and logged, or a layer
+        temperature or pressure in neither.
+    """
+    from plumeIR.atmosphere.observer import KEY_OF, QUANTITIES, resolve_observer
     try:
         cls, name = _GEOMETRY_CLASSES[_geometry_type(raw)]
     except KeyError:
         raise ConfigError(f"Unknown geometry type: {raw.get('type')}") from None
-    return cls(**_section_kwargs("GEOMETRY", raw, cls, name))
+    kwargs = _section_kwargs("GEOMETRY", raw, cls, name)
+    values, logged = resolve_observer(
+        {q: raw.get(KEY_OF[q]) for q in QUANTITIES}, kwargs.get("obs_log"),
+        check_files=check_files)
+    if cls is LayerGeometry:
+        for q in ("temp", "pres"):
+            if values[q] is None:
+                if check_files:
+                    raise ConfigError(
+                        f"GEOMETRY.{KEY_OF[q]}: required in the layer geometry, and "
+                        f"obs_log ({Path(kwargs['obs_log']).name}) has no {q} column")
+                values[q] = float("nan")
+        kwargs.update(atm_temp=values["temp"], atm_pres=values["pres"], obs_rh=values["rh"])
+        if kwargs.get("plume_pres") is None:
+            kwargs["plume_pres"] = values["pres"]
+    else:
+        kwargs.update({KEY_OF[q]: values[q] for q in QUANTITIES})
+    return cls(**kwargs)
 
 
 def build_preprocess(raw: dict, geometry_type: GeometryType) -> PreprocessConfig:
@@ -637,6 +680,22 @@ def _make_gas_param(
     )
 
 
+def _observer_h2o_vmr(geometry, resolved_defaults: dict) -> float | None:
+    """
+    The ambient H2O VMR [ppmv] at the measured humidity (layer), or None.
+
+    ``obs_rh`` at ``atm_temp`` and ``atm_pres`` (the measurements at the
+    instrument).  None outside the layer geometry, without ``obs_rh``, or
+    when ``*DEFAULTS H2O_conc`` is set, which wins.
+    """
+    if not isinstance(geometry, LayerGeometry) or geometry.obs_rh is None:
+        return None
+    if resolved_defaults.get("H2O", {}).get("conc") is not None:
+        return None
+    vmr = float(rh_to_vmr(geometry.obs_rh, pres=geometry.atm_pres, temp=geometry.atm_temp))
+    return vmr if math.isfinite(vmr) else None
+
+
 def build_parameter_set(
     window: FitWindowConfig,
     geometry: LayerGeometry | EmissionGeometry | SolarGeometry,
@@ -660,6 +719,16 @@ def build_parameter_set(
 
     def _sp(species: str, field: str, standards: dict, fallback: object = None):
         return _species_param(species, field, {}, resolved_defaults, standards, fallback)
+
+    # Layer: the humidity measured at the instrument gives the ambient H2O
+    # reference VMR, unless *DEFAULTS H2O_conc sets it (DEFER-31).  Only the
+    # reference (scaling = 1) moves; fitted columns do not.
+    h2o_vmr = _observer_h2o_vmr(geometry, resolved_defaults)
+
+    def _sp_atm(species: str, field: str, standards: dict, fallback: object = None):
+        if h2o_vmr is not None and species == "H2O" and field == "conc":
+            return h2o_vmr
+        return _sp(species, field, standards, fallback)
 
     # ------------------------------------------------------------------
     # 1. Polynomial background
@@ -708,7 +777,7 @@ def build_parameter_set(
             # slant table, so the VMR-grid bounds do not apply.
             param = replace(_make_gas_param(
                 species, kind=ParameterKind.GAS_ATM, init_scaling=1.0,
-                temp=atm_temp, pres=atm_pres, pathlength=atm_path, sp_fn=_sp,
+                temp=atm_temp, pres=atm_pres, pathlength=atm_path, sp_fn=_sp_atm,
                 continuum=window.uses_2d(species, plume=False) and not solar,
             ), name=window.atm_name(species))
             if species in window.dual_gases and not aerosol_switch(
@@ -925,14 +994,18 @@ def build_parameter_set(
                 bounds = (plume_t_lo, plume_t_hi),
                 kind   = ParameterKind.TEMPERATURE,
             ))
-        if window.atm_temp_from is not None or fit_atm_temp:
+        logged_temp = getattr(geometry, "obs_log", None) is not None
+        if window.atm_temp_from is not None or fit_atm_temp or logged_temp:
             # Staged ambient temperature, as plume_temp above: FIXED, its value
             # replaced per spectrum by retrieval.run with the source window's
-            # fit; an inherited GEOMETRY.fit_atm_temp is overridden.
+            # fit; an inherited GEOMETRY.fit_atm_temp is overridden.  With
+            # obs_log, held at the log's median here and set per spectrum to
+            # the logged temperature (retrieval.run._logged_observer); without
+            # one, a held atm_temp is the geometry's and needs no parameter.
             params.append(Parameter(
                 name   = "atm_temp",
                 value  = float(min(max(geometry.atm_temp, atm_t_lo), atm_t_hi)),
-                vary   = window.atm_temp_from is None,
+                vary   = window.atm_temp_from is None and bool(fit_atm_temp),
                 bounds = (atm_t_lo, atm_t_hi),
                 kind   = ParameterKind.TEMPERATURE,
             ))

@@ -67,35 +67,75 @@ LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 # Log handlers
 # =============================================================================
 
-def attach_log_handler(handler: logging.Handler, level: int, fmt: str) -> dict[str, int]:
+class _PassOn(logging.Handler):
+    """
+    Pass a logger's records on to its ancestors' handlers, from a level up.
+
+    Stands in for propagation while :func:`attach_log_handler` holds the
+    logger open to DEBUG: the ancestors' handlers (a script's
+    ``logging.basicConfig``, a notebook's console) receive what they did
+    before the run, not its DEBUG records.  Walks the ancestors as
+    ``Logger.callHandlers`` does, without its last-resort handler: the
+    logger's own handlers (``NullHandler`` at least) already count as found.
+    """
+
+    def __init__(self, logger: logging.Logger, level: int) -> None:
+        super().__init__(level)
+        self._parent = logger.parent
+
+    def emit(self, record: logging.LogRecord) -> None:
+        node = self._parent
+        while node is not None:
+            for handler in node.handlers:
+                if record.levelno >= handler.level:
+                    handler.handle(record)
+            if not node.propagate:
+                break
+            node = node.parent
+
+
+def attach_log_handler(handler: logging.Handler, level: int, fmt: str) -> dict[str, tuple]:
     """
     Attach one handler to every logger in :data:`LOGGERS`.
 
     The loggers are opened to DEBUG so the handler's own level decides what
-    passes.
+    passes.  Propagation to the loggers' ancestors is replaced, for as long
+    as the handler is attached, by a handler that passes on only records at
+    or above each logger's previous effective level: handlers the caller set
+    up (``logging.basicConfig(level=logging.INFO)``) see what they saw
+    before, not the run's DEBUG records.
 
     Returns
     -------
-    dict[str, int]
-        The levels the loggers had, for :func:`detach_log_handler`.
+    dict[str, tuple]
+        Per logger, its previous level, propagation and the stand-in handler
+        (``None`` when it did not propagate), for :func:`detach_log_handler`.
     """
     handler.setLevel(level)
     handler.setFormatter(logging.Formatter(fmt, datefmt="%H:%M:%S"))
     previous = {}
     for name in LOGGERS:
         lg = logging.getLogger(name)
-        previous[name] = lg.level
+        pass_on = _PassOn(lg, lg.getEffectiveLevel()) if lg.propagate else None
+        previous[name] = (lg.level, lg.propagate, pass_on)
+        if pass_on is not None:
+            lg.addHandler(pass_on)
+            lg.propagate = False
         lg.setLevel(logging.DEBUG)
         lg.addHandler(handler)
     return previous
 
 
-def detach_log_handler(handler: logging.Handler, previous: dict[str, int]) -> None:
-    """Remove and close a handler, and restore the logger levels it changed."""
+def detach_log_handler(handler: logging.Handler, previous: dict[str, tuple]) -> None:
+    """Remove and close a handler, and restore what attaching it changed."""
     for name in LOGGERS:
         lg = logging.getLogger(name)
         lg.removeHandler(handler)
-        lg.setLevel(previous[name])
+        level, propagate, pass_on = previous[name]
+        if pass_on is not None:
+            lg.removeHandler(pass_on)
+        lg.setLevel(level)
+        lg.propagate = propagate
     handler.close()
 
 

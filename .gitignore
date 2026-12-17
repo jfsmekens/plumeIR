@@ -71,9 +71,11 @@ bbt*.out
 *.swp
 *.swo
 
-# Jupyter
+# Jupyter.  The example notebooks (examples/notebooks/*.ipynb) are committed
+# with their outputs; what running them writes beside them is not.
 .ipynb_checkpoints/
-*.ipynb
+examples/notebooks/cache/
+examples/notebooks/*.log
 
 # pytest
 .pytest_cache/

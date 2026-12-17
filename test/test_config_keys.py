@@ -42,8 +42,8 @@ filter_string : 2021
 *GEOMETRY
 type        : layer
 pathlength  : 1.0
-atm_temp    : 280
-atm_pres    : 1000
+obs_temp    : 280
+obs_pres    : 1000
 plume_temp  : 400
 plume_pres  : 1000
 {extra_geom}
@@ -97,6 +97,12 @@ _NOT_KEYS = {
     "PlotConfig": {"background"},
 }
 
+#: Dataclass fields filled from a key of another name (DEFER-31): the layer's
+#: parameter and gas-table pressure are the measurements at the instrument.
+_FILLED_FROM = {
+    "LayerGeometry": {"atm_temp": "obs_temp", "atm_pres": "obs_pres"},
+}
+
 
 @pytest.mark.parametrize("cls, section, geometry", [
     (DataConfig, "DATA", None),
@@ -109,7 +115,9 @@ _NOT_KEYS = {
     (PreprocessConfig, "PREPROCESS", None),       # one class for every geometry
 ])
 def test_dataclass_fields_are_the_keys_the_geometry_reads(cls, section, geometry):
-    field_names = {f.name for f in dataclasses.fields(cls)} - _NOT_KEYS.get(cls.__name__, set())
+    filled = _FILLED_FROM.get(cls.__name__, {})
+    field_names = {filled.get(f.name, f.name) for f in dataclasses.fields(cls)} \
+        - _NOT_KEYS.get(cls.__name__, set())
     key_names = {k.name for k in keys.section_keys(section)
                  if k.name != "type" and (geometry is None or k.used_in(geometry))}
     assert field_names == key_names
@@ -120,6 +128,8 @@ def test_dataclass_fields_are_the_keys_the_geometry_reads(cls, section, geometry
 ])
 def test_dataclass_defaults_come_from_the_catalogue(cls, geometry):
     for f in dataclasses.fields(cls):
+        if f.name in _FILLED_FROM.get(cls.__name__, {}):
+            continue                                    # required, no default
         key = keys.KEYS[("GEOMETRY", f.name)]
         if f.default is not dataclasses.MISSING:
             assert f.default == key.default_for(geometry), f.name
@@ -180,9 +190,20 @@ def test_no_key_is_inert():
     # obs_temp / obs_rh were inert until sounding : surface (2026-12-01)
     inert = {(k.section, k.name) for k in keys.KEYS.values() if k.inert}
     assert inert == set()
-    # the aerosol *DEFAULTS sigma field stays only while the repository
-    # configs set it (developer to decide, 2026-11-12)
-    assert [k.name for k in keys.DEFAULTS_FIELDS["aerosol"].values() if k.inert] == ["sigma"]
+    assert not [k.name for k in keys.DEFAULTS_FIELDS["aerosol"].values() if k.inert]
+
+
+def test_removed_keys_are_ignored_with_a_warning(caplog):
+    """use_babs_aero and <AEROSOL>_sigma removed (developer, 2026-12-13)."""
+    from plumeIR.config.parser import migrate_removed_keys
+    caplog.set_level(logging.WARNING, logger="plumeIR")
+    raw = {"RETRIEVAL": {"use_babs_aero": True, "fit_fov": True},
+           "DEFAULTS": {"h2so4_aq_sigma": 1.5, "ASH_sigma": 1.5, "so2_conc": 1.0}}
+    out = migrate_removed_keys(raw)
+    assert out["RETRIEVAL"] == {"fit_fov": True}
+    assert out["DEFAULTS"] == {"so2_conc": 1.0}
+    assert "use_babs_aero" in raw["RETRIEVAL"]          # input not modified
+    assert caplog.text.count("was removed and is ignored") == 3
 
 
 # =============================================================================
@@ -334,7 +355,7 @@ def test_path_keys_come_from_the_catalogue():
     assert set(PATH_KEYS) == {
         ("DATA", "data_dir"), ("MODEL", "cache_dir"),
         ("GEOMETRY", "atm_path"), ("GEOMETRY", "sounding"),
-        ("PREPROCESS", "self_file"),
+        ("GEOMETRY", "obs_log"), ("PREPROCESS", "self_file"),
     }
     assert RFM_ATM_KEYS == {("GEOMETRY", "atm_path"), ("GEOMETRY", "sounding")}
 
@@ -518,44 +539,18 @@ def test_broad_width_needs_the_component_on(tmp_path):
         _build(tmp_path, extra_retr="fit_broad_width : True")
 
 
-# The air at the instrument: atm_* in layer, obs_* in emission and solar.
-# Under the other family's name it is an error, never ignored (2026-12-02).
+# The air at the instrument is obs_* in every geometry (DEFER-31, 2026-12-16);
+# atm_temp / atm_pres are the layer's parameter and table pressure, filled
+# from them (test_observer.py).
 
-@pytest.mark.parametrize("name, other", [("obs_temp", "atm_temp"),
-                                         ("obs_pres", "atm_pres")])
-def test_observer_key_in_layer_is_an_error(tmp_path, name, other):
-    with pytest.raises(ConfigError, match=f"GEOMETRY.{name}: the layer geometry "
-                                          f"takes .* as {other}"):
-        _build(tmp_path, extra_geom=f"{name} : 285.0")
-
-
-@pytest.mark.parametrize("name, other", [("atm_temp", "obs_temp"),
-                                         ("atm_pres", "obs_pres")])
-def test_layer_key_in_emission_is_an_error(tmp_path, name, other):
-    from plumeIR.config.builder import build_from_config
-    from test_config import _minimal_emission_config
-    atm = tmp_path / "mls.atm"
-    atm.write_text("! dummy\n")
-    cfg = tmp_path / "emis.ini"
-    cfg.write_text(_minimal_emission_config(atm, extra_geom=f"{name} : 285.0"))
-    with pytest.raises(ConfigError, match=f"GEOMETRY.{name}: the emission geometry "
-                                          f"takes .* as {other}"):
-        build_from_config(cfg)
+@pytest.mark.parametrize("gtype", ["layer", "emission", "solar"])
+@pytest.mark.parametrize("name", ["obs_temp", "obs_pres", "obs_rh", "obs_log"])
+def test_observer_keys_in_every_geometry(gtype, name):
+    assert gtype in keys.lookup("GEOMETRY", name).geometries
 
 
-@pytest.mark.parametrize("name, other", [("atm_temp", "obs_temp"),
-                                         ("atm_pres", "obs_pres")])
-def test_layer_key_in_solar_is_an_error(tmp_path, name, other):
-    from plumeIR.config.builder import build_from_config
-    from test_solar_spectrum import _config
-    with pytest.raises(ConfigError, match=f"GEOMETRY.{name}: the solar geometry "
-                                          f"takes .* as {other}"):
-        build_from_config(_config(tmp_path, f"{name} : 285.0"))
-
-
-def test_air_at_instrument_help_names_the_counterpart():
-    for name, other in (("atm_temp", "obs_temp"), ("atm_pres", "obs_pres"),
-                        ("obs_temp", "atm_temp"), ("obs_pres", "atm_pres")):
-        assert other in keys.lookup("GEOMETRY", name).help
-    assert keys.lookup("GEOMETRY", "atm_pres").unit == "hPa"
+def test_atm_keys_are_not_config_keys():
+    for name in ("atm_temp", "atm_pres"):
+        assert keys.lookup("GEOMETRY", name) is None
+    assert keys.lookup("GEOMETRY", "obs_pres").unit == "hPa"
     assert keys.lookup("GEOMETRY", "plume_pres").unit == "hPa"

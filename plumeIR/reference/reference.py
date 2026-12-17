@@ -127,7 +127,7 @@ def build_reference(
     geometry : LayerGeometry
         Layer geometry parameters (pathlength, T, P).
     retrieval : Retrieval
-        Retrieval flags (fit_r0, fit_wt, use_babs_aero).
+        Retrieval flags (fit_r0, fit_wt).
     model : ModelConfig
         Model resolution (nperwn, model_padding, cache_dir).
     params : ParameterSet
@@ -319,6 +319,17 @@ def _file_digest(path: Path) -> bytes:
     return hashlib.sha256(Path(path).read_bytes()).digest()
 
 
+#: Geometry fields that never reach a Reference, left out of its cache key
+#: (added 2026-12-16, DEFER-31, so existing keys stand).  ``obs_log`` acts
+#: through the values built from it, which are geometry fields (layer
+#: ``atm_temp`` / ``atm_pres``; emission and solar ``obs_*``, which build the
+#: profile), and per spectrum, never in a table.  In the layer geometry
+#: ``obs_rh`` acts through the H2O reference column (a parameter's
+#: ``ref_column``, hashed below) and the position is only recorded.
+_KEY_SKIP: frozenset = frozenset({"obs_log"})
+_KEY_SKIP_LAYER: frozenset = _KEY_SKIP | {"obs_rh", "lat", "lon", "obs_height"}
+
+
 def _reference_cache_key(
     window:    FitWindowConfig,
     geometry,
@@ -367,14 +378,18 @@ def _reference_cache_key(
     h.update(repr((float(window.wn_start), float(window.wn_stop),
                    tuple(window.atm_gases), tuple(window.plume_gases),
                    tuple(window.plume_aero), tuple(window.continuum_gases))).encode())
+    skip = _KEY_SKIP_LAYER if type(geometry).__name__ == "LayerGeometry" else _KEY_SKIP
     for f in dataclasses.fields(geometry):
+        if f.name in skip:
+            continue
         value = getattr(geometry, f.name)
         h.update(f"|{f.name}={value!r}".encode())
         if isinstance(value, Path) and value.is_file():
             h.update(_file_digest(value))
     h.update(repr((float(model.nperwn), float(model.model_padding))).encode())
-    h.update(repr((bool(retrieval.use_babs_aero),
-                   bool(retrieval.fit_wt))).encode())
+    # True stands where use_babs_aero was (removed 2026-12-13, always True in
+    # effect), so existing cached references keep their keys.
+    h.update(repr((True, bool(retrieval.fit_wt))).encode())
     h.update(repr([(p.name, float(p.ref_column)) for p in params]).encode())
     for item in extra:
         h.update(b"|")

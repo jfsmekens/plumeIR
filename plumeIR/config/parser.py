@@ -56,6 +56,23 @@ MOVED_KEYS: dict[tuple[str, str], str] = {
     ("GEOMETRY", "self_file"):     "PREPROCESS",    # 2026-11-15
 }
 
+#: Keys removed (developer, 2026-12-13): they had no effect, and every run
+#: uses the behaviour they described.  A config that sets them is read, with
+#: one warning, by :func:`migrate_removed_keys`; ``(section, key)`` -> what
+#: happens instead.
+REMOVED_KEYS: dict[tuple[str, str], str] = {
+    ("RETRIEVAL", "use_babs_aero"):
+        "the emission model always attenuates with aerosol extinction and "
+        "emits with aerosol absorption",
+}
+
+#: ``*DEFAULTS`` fields removed (developer, 2026-12-13), read with one
+#: warning by :func:`migrate_removed_keys`: ``<AEROSOL>_<field>`` -> what
+#: happens instead.
+REMOVED_DEFAULTS_FIELDS: dict[str, str] = {
+    "sigma": "every aerosol table uses a log-normal width of 1.5 (standards.AERO_SIZE_SPREAD)",
+}
+
 #: Keys renamed in place (2026-11-19): every fit flag is ``fit_`` plus the parameter it controls, and
 #: plume quantities are named ``plume...``.  Old names are read, with a
 #: warning, by :func:`migrate_renamed_keys`, in whichever section they stand.
@@ -70,6 +87,20 @@ RENAMED_KEYS: dict[str, str] = {
     "model_gas_emission":   "model_plume_emission",
     "nu_shift":             "shift",
     "min_signal":           "min_sun_fraction",      # 2026-12-07
+    # The air at the instrument is a measurement, obs_* in every geometry
+    # (2026-12-16, DEFER-31); the layer path keeps atm_temp / atm_pres as
+    # internal names (the parameter, the gas tables' pressure).
+    "atm_temp":             "obs_temp",
+    "atm_pres":             "obs_pres",
+}
+
+#: ``*PLOT rh`` became ``*GEOMETRY obs_rh`` (2026-12-16, DEFER-31): the
+#: humidity at the observer is a measurement, as temperature and pressure.
+#: ``*GEOMETRY sounding : surface`` was removed the same day: the observer
+#: measurements now adjust every profile, so it equals no sounding.  Both
+#: read with a warning by :func:`migrate_observer_keys`.
+OBSERVER_MOVED: dict[tuple[str, str], tuple[str, str]] = {
+    ("PLOT", "rh"): ("GEOMETRY", "obs_rh"),
 }
 
 # Column at which inline comments start in the written file
@@ -211,6 +242,44 @@ def migrate_moved_keys(raw: dict) -> dict:
     return out
 
 
+def migrate_removed_keys(raw: dict) -> dict:
+    """
+    Drop keys removed from the config (:data:`REMOVED_KEYS`,
+    :data:`REMOVED_DEFAULTS_FIELDS`), with one warning each.
+
+    Parameters
+    ----------
+    raw : dict
+        A raw config dict (:func:`read_config` output, or a client's).
+
+    Returns
+    -------
+    dict
+        A copy without the removed keys; the input is not modified.
+    """
+    out = dict(raw)
+    for (section, name), instead in REMOVED_KEYS.items():
+        values = out.get(section)
+        if isinstance(values, dict) and name in values:
+            out[section] = {k: v for k, v in values.items() if k != name}
+            logger.warning("%s.%s was removed and is ignored: %s. Delete it from "
+                           "the config file.", section, name, instead)
+    defaults = out.get("DEFAULTS")
+    if isinstance(defaults, dict):
+        kept = {}
+        for key, value in defaults.items():
+            field = next((f for f in REMOVED_DEFAULTS_FIELDS
+                          if key.lower().endswith("_" + f)), None)
+            if field is None:
+                kept[key] = value
+            else:
+                logger.warning("DEFAULTS.%s was removed and is ignored: %s. Delete "
+                               "it from the config file.", key,
+                               REMOVED_DEFAULTS_FIELDS[field])
+        out["DEFAULTS"] = kept
+    return out
+
+
 def _rename_keys(section: dict, where: str, renamed: set[str]) -> dict:
     """One section with :data:`RENAMED_KEYS` applied (a copy); the new name wins."""
     out: dict = {}
@@ -227,8 +296,9 @@ def _rename_keys(section: dict, where: str, renamed: set[str]) -> dict:
                 out[key] = value
             continue
         if new in section:
-            logger.warning("%s.%s is also set as %s; the %s value is used and the "
-                           "%s one ignored", where, key, new, new, key)
+            logger.warning("%s.%s is also set as %s; the %s value (%s) is used and "
+                           "the %s one (%s) ignored", where, key, new, new,
+                           section[new], key, value)
             continue
         renamed.add(f"{key} → {new}")
         out[new] = value
@@ -281,9 +351,59 @@ def migrate_renamed_keys(raw: dict) -> dict:
             fits.append(f)
         out["fits"] = fits
     if renamed:
-        logger.warning("Former names renamed (2026-11-19: fit flags are fit_<parameter>, "
-                       "plume quantities plume..., nu_shift is shift): %s. Update the "
-                       "config file.", ", ".join(sorted(renamed)))
+        logger.warning("Former names renamed (fit flags are fit_<parameter>, plume "
+                       "quantities plume..., nu_shift is shift; the air at the "
+                       "instrument is obs_temp / obs_pres in every geometry): %s. "
+                       "Update the config file.", ", ".join(sorted(renamed)))
+    return out
+
+
+def migrate_observer_keys(raw: dict) -> dict:
+    """
+    Read the observer keys of configs written before 2026-12-16.
+
+    ``*PLOT rh`` is read as ``*GEOMETRY obs_rh`` (:data:`OBSERVER_MOVED`;
+    where both are set, ``obs_rh`` wins and the warning gives both values),
+    and ``*GEOMETRY sounding : surface`` as no sounding, the observer
+    measurements adjusting the climatology as they now always do.  One
+    warning each.
+
+    Parameters
+    ----------
+    raw : dict
+        A raw config dict (:func:`read_config` output, or a client's).
+
+    Returns
+    -------
+    dict
+        A copy with the current keys; the input is not modified.
+    """
+    out = dict(raw)
+    for (old_sec, old), (new_sec, new) in OBSERVER_MOVED.items():
+        section = out.get(old_sec)
+        if not isinstance(section, dict) or old not in section:
+            continue
+        old_section = dict(section)
+        value = old_section.pop(old)
+        target = dict(out.get(new_sec) or {})
+        if target.get(new) is not None and value is not None:
+            logger.warning("%s.%s (%s) is also set as %s.%s (%s); the %s value is "
+                           "used. Delete %s.%s from the config file.", old_sec, old,
+                           value, new_sec, new, target[new], new, old_sec, old)
+        elif value is not None:
+            target[new] = value
+            logger.warning("%s.%s is now %s.%s (a measurement at the observer); read "
+                           "as such here. Move it in the config file.", old_sec, old,
+                           new_sec, new)
+        out[old_sec] = old_section
+        out[new_sec] = target
+    geom = out.get("GEOMETRY")
+    if isinstance(geom, dict) and isinstance(geom.get("sounding"), str) \
+            and geom["sounding"].strip().lower() == "surface":
+        out["GEOMETRY"] = {**geom, "sounding": None}
+        logger.warning("GEOMETRY.sounding : surface was removed: obs_temp, obs_pres "
+                       "and obs_rh now adjust every profile, so it is read as no "
+                       "sounding. Set sounding : None in the config file.")
     return out
 
 
@@ -436,7 +556,8 @@ def normalise(raw: dict) -> dict:
     dict
         A converted copy (sections copied, values shared).
     """
-    raw = migrate_species_names(migrate_moved_keys(migrate_renamed_keys(raw)))
+    raw = migrate_species_names(migrate_moved_keys(migrate_observer_keys(
+        migrate_renamed_keys(migrate_removed_keys(raw)))))
     out = dict(raw)
     for section in _NAMED_SECTIONS:
         if isinstance(raw.get(section), dict):
@@ -550,7 +671,8 @@ def read_config(path: str | Path) -> dict:
 
     n_fits = len(result["fits"])
     logger.debug("Parsed '%s': %d fit window(s)", path.name, n_fits)
-    return migrate_species_names(migrate_moved_keys(migrate_renamed_keys(result)))
+    return migrate_species_names(migrate_moved_keys(migrate_observer_keys(
+        migrate_renamed_keys(migrate_removed_keys(result)))))
 
 
 #: Width of the key column in a written config: the longest catalogued key

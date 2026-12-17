@@ -31,6 +31,7 @@ plumeIR analyse RESULTS_FOLDER [RESULTS_FOLDER ...] [options]
 plumeIR plot RESULTS_FOLDER {list,ratio,series,fit,canvas} [options]
 plumeIR sun CONFIG [--csv FILE]
 plumeIR sounding --lat LAT --lon LON --time TIME [options]
+plumeIR example-data [NAME ...] [--to DIR]
 ```
 
 `python -m plumeIR` is the same program. `plumeIR analyse` analyses finished
@@ -38,6 +39,9 @@ series ([Composition analysis](#composition-analysis)); `plumeIR sun` checks a
 solar config before fitting ([Solar occultation](#solar-occultation));
 `plumeIR sounding` downloads the radiosonde sounding nearest a site and time
 (UTC), and with `--climatology ATM` also writes the profile merged with it.
+`plumeIR example-data` downloads the example spectra (`layer`, `emission`,
+`solar` or `all`; no name lists them) into `--to DIR`, default `data`, where
+the example configs look when run from the repository's root.
 Each has `--help`. The options of a run, for every geometry:
 
 | Option | Effect |
@@ -279,6 +283,10 @@ Everything the command line does is a library function, so a script or a
 notebook can run a series, reopen a results folder and draw the same figures.
 `import plumeIR` is light: each name loads its module on first use.
 
+**Example data.** `plumeIR.example_data.fetch_example_data(name, folder)`
+downloads an example dataset, as `plumeIR example-data` does, and returns its
+folder.
+
 **Running.** `plumeIR.run` does what `plumeIR CONFIG` does, and writes the
 same results folder (`save=False` keeps everything in memory):
 
@@ -323,7 +331,9 @@ fits = res.fits(0)                # the first spectrum's fits, by window
 **Plots.** Every plot function takes the library's data and an optional
 `ax`; without one it makes its own figure, and it returns `(fig, ax)`. It
 never opens a window or saves a file, so it works the same in a script, a
-notebook or a GUI:
+notebook or a GUI. **In a notebook, run `%matplotlib inline` once first:** a
+figure that never went through pyplot is otherwise shown as a line of text,
+not drawn. The notebooks in `examples/notebooks/` do this.
 
 ```python
 from plumeIR.plotting import plot_fit, plot_ratio, plot_series
@@ -354,7 +364,8 @@ analysis.ratios[["series_line", "series_line_err", "change"]]
 
 `plumeIR.build_config(dict)` builds a config without a file,
 `plumeIR.prepare_run(config)` builds the references and parameters once, and
-`plumeIR.fit_spectrum(spectrum, setup)` fits one spectrum with them. The
+`plumeIR.fit_spectrum(spectrum, setup)` fits one spectrum with them
+(`examples/notebooks/02_python.ipynb` goes through these steps). The
 code map, with every module, is [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Solar occultation

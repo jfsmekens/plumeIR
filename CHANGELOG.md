@@ -1,7 +1,7 @@
 # Changelog
 
 - [Moving from v2 to v3](#moving-from-v2-to-v3): what changes for a v2 user, and by how much
-- [3.0.0rc8](#300rc8--2026-12-12), [3.0.0rc7](#300rc7--2026-12-08), [3.0.0rc6](#300rc6--2026-11-23), [3.0.0rc5](#300rc5--2026-11-18), [3.0.0rc4](#300rc4--2026-11-15), [3.0.0rc3](#300rc3--2026-11-13): the previews
+- [3.0.0rc9](#300rc9--2026-12-16), [3.0.0rc8](#300rc8--2026-12-12), [3.0.0rc7](#300rc7--2026-12-08), [3.0.0rc6](#300rc6--2026-11-23), [3.0.0rc5](#300rc5--2026-11-18), [3.0.0rc4](#300rc4--2026-11-15), [3.0.0rc3](#300rc3--2026-11-13): the previews
 
 ---
 
@@ -203,6 +203,88 @@ explained.
 
 # Previews
 
+## 3.0.0rc9 — 2026-12-16
+
+The air measured at the instrument is entered the same way in every
+geometry, and is always used. **Results are unchanged**: the layer (418
+spectra) and emission (300) validation runs are bit-identical and load the
+same cached references. Emission and solar change only for a config that
+sets `obs_temp`, `obs_pres` or `obs_rh`, which none of the examples or
+validation configs does. An old config is read, with a
+warning naming each new key.
+
+### The measurements at the instrument (`*GEOMETRY`)
+
+- **`obs_temp` [K], `obs_pres` [hPa], `obs_rh` [%] in every geometry**:
+  measurements at the instrument at the time of measurement. Before, the
+  layer geometry called the first two `atm_temp` and `atm_pres` and the
+  emission and solar geometries used them only with `sounding : surface`.
+- **Layer.** `obs_temp` and `obs_pres` are required (they were already).
+  `atm_temp` / `atm_pres` in a config are read as `obs_temp` / `obs_pres`,
+  with a warning; given both ways, `obs_*` wins and the warning shows both
+  values. `atm_temp` stays the name of the fitted path temperature (results,
+  `targets`, `fit_atm_temp`, `atm_temp_from`, `atm_temp_step`), held at or
+  fitted from `obs_temp`. `plume_pres` defaults to `obs_pres`. `lat`,
+  `lon`, `obs_height` are accepted and recorded in `summary.txt`.
+- **Layer humidity.** `obs_rh` sets the ambient H2O reference column (the
+  water the measured humidity holds at `obs_temp`, `obs_pres`) unless
+  `*DEFAULTS H2O_conc` is given, which wins; the fitted H2O columns do not
+  change, only what scaling 1 means. It also places the ambient point on H2O
+  ratio panels, which `*PLOT rh` did: `*PLOT rh` is removed and read as
+  `obs_rh`, with a warning.
+- **Emission and solar: the measurements always move the profile**,
+  whatever its source (the climatology alone, a sounding file, `auto`).
+  `sounding : surface` is removed: it equals no sounding plus `obs_*`, and
+  is read so, with a warning. Each offset is taken against the profile at
+  `obs_height`; the pressure scales the whole column (heights rebuilt
+  hydrostatically), the humidity tapers to no change 2 km above the
+  observer, the temperature offset to zero 2 km above it over a sounding or
+  at the tropopause over the climatology alone (as `surface` did). An entry
+  more than 5 K or 5 hPa from the profile is applied with a warning. `lat`
+  is required with any of them.
+- **Solar `obs_pres`** now sets the profile's pressure as well as the Xgas
+  dry-air column (it set only the latter unless `sounding : surface`).
+- **Emission.** `summary.txt` compares the median opaque-band brightness
+  temperature (`env_bt_opaque`, the air within metres of the instrument)
+  with `obs_temp`, warning above 2 K. With `dt_prox_from : opaque_bt`,
+  `dt_prox` is what remains after the thermometer.
+- **`obs_log`: readings that change over a series.** A CSV with a `time`
+  column (the spectra's clock, no time zone) and any of `temp`, `pres`, `rh`,
+  interpolated linearly to each spectrum's mid-acquisition time; a spectrum
+  outside the log is an error. A quantity comes from the log or from its
+  single key, not both. What is built once per series (layer gas tables,
+  the emission and solar profile) uses the log's median; per spectrum the
+  layer `atm_temp` is held at (or fitted from) the logged temperature (so
+  with a log it appears in every window's results, held), the
+  emission `dt_prox` is the logged temperature minus the median and the
+  `H2O_sc` start follows the logged humidity, and the solar Xgas dry-air
+  column follows the logged pressure. `obs_log` and `dt_prox_from` cannot
+  both be set. Entering readings live, from the GUI, is planned.
+- **Outputs.** `results_wide.csv` gains `obs_temp`, `obs_pres`, `obs_rh`
+  per spectrum (the values used; only those given). `summary.txt` gives
+  their source (the values, or the log with its SHA-256, readings and span),
+  each logged quantity's median and range over the spectra, and the site.
+- Guide: section 3.0 is new; 3.1-3.3 and 7 updated.
+
+### Python names
+
+- `plumeIR.atmosphere.observer` is new: `read_observer_log`,
+  `ObserverLog`, `resolve_observer`, `observe`, `ObserverReading`,
+  `readings_table`. `Spectrum.observer` holds a spectrum's reading.
+- `profile.adjust_to_surface` is now `adjust_to_observer(atm, obs_height,
+  lat, *, temp, rh, pres, temp_taper)`; `ProfileRecord.mode` is `file`,
+  `auto` or `climatology` (was `surface`), and its `observer` holds the
+  entries.
+- `PlotConfig.rh` and `SeriesResults(rh=)` are removed (the humidity is
+  `geometry.obs_rh`); `analysis.data.ambient_column` reads it there too.
+- `DryAirColumn.for_spectrum` and `.with_pressures` carry the logged
+  pressures.
+
+### Updated in this preview (2026-12-17)
+
+- `examples/notebooks/01_command_line.ipynb` rerun top to bottom (one cell
+  had been saved while still running). No result, key or Python name changed.
+
 ## 3.0.0rc8 — 2026-12-12
 
 plumeIR is now a Python package first, a command line second (a GUI, not yet
@@ -213,6 +295,38 @@ unchanged,** except that the ratio regression now defaults to ODR and two
 `ratios.csv` columns are renamed (below).
 Figures change in look. Python names moved without aliases: a script written
 against rc7 needs the new names listed at the end.
+
+### Experimental in the layer geometry (added to this preview 2026-12-13)
+
+- **HF and plume aerosols in the layer geometry are experimental**, with a
+  warning at run time: no v3 validation. On the one dataset compared, HF
+  reads 2.9 times v2's (HF/SO2 0.048 against 0.030), plausibly for the
+  line-shape reason HCl does, which a comparison with v2 cannot confirm;
+  WATER's fitted radius sits on its lower bound in most spectra. Aerosols
+  remain supported in the emission geometry. The README's Validation section
+  now says what the comparisons with earlier codes show and what they do not.
+- **Two config keys removed**, both without effect: `*RETRIEVAL`
+  `use_babs_aero` (the emission model always attenuates with aerosol
+  extinction and emits with aerosol absorption) and the aerosol `*DEFAULTS`
+  field `<AEROSOL>_sigma` (every aerosol table uses a log-normal width of
+  1.5). A config that sets them is read, with a warning to delete them.
+
+### Example data and notebooks (added to this preview 2026-12-13)
+
+- **`plumeIR example-data NAME`** downloads the spectra of an example
+  (`layer`, `emission`, `solar`, or `all`), checks their SHA-256 and unpacks
+  them into `data/`, where `examples/*.ini` look when run from the
+  repository's root; `plumeIR.example_data.fetch_example_data` from Python.
+  The spectra are release assets of
+  [jfsmekens/plumeIR-example-data](https://github.com/jfsmekens/plumeIR-example-data),
+  CC BY 4.0.
+- **Five notebooks in `examples/notebooks/`**, saved with their outputs: a
+  run from the command line, the same run from Python step by step (reference
+  build, one fit, the series), the composition analysis, the emission
+  example and the solar example.
+- **USAGE, "From Python"**: in a notebook, run `%matplotlib inline` once
+  before using the plot functions; a figure that never went through pyplot is
+  otherwise shown as text.
 
 ### Ratio regression
 

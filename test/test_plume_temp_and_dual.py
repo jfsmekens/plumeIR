@@ -84,10 +84,10 @@ polydeg     : 2
 def _build(tmp_path: Path, gtype: str = "layer", geom: str = "",
            fit0: str = "", fit1: str = "", fit2: str = "") -> dict:
     path = tmp_path / "run.ini"
-    # The air at the instrument is atm_* in layer, obs_* elsewhere; the other
-    # family's name is a ConfigError (validator._AIR_AT_INSTRUMENT).
-    air = ("atm_temp    : 280\natm_pres    : 1000" if gtype == "layer"
-           else "obs_temp    : 280\nobs_pres    : 1000")
+    # The layer geometry requires the air measured at the instrument; emission
+    # and solar take it optionally, to move the profile (which needs lat).
+    air = ("obs_temp    : 280\nobs_pres    : 1000" if gtype == "layer"
+           else "")
     path.write_text(_INI.format(data_dir=tmp_path, gtype=gtype, geom=geom, air=air,
                                 fit0=fit0, fit1=fit1, fit2=fit2), encoding="utf-8")
     return build_from_raw(read_config(path), base_dir=tmp_path)

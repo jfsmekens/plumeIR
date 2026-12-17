@@ -108,15 +108,20 @@ GAS_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
 #                yields a consistent number density (mirrors the gas ref_SCD
 #                convention).  MEC is intensive (independent of N), so this
 #                affects interpretation/output, not the fitted OD.
-#         size [µm], sigma (log-normal std dev), min_size/max_size [µm],
+#         size [µm], min_size/max_size [µm],
 #         comp (species-specific composition: weight or mass fraction)
 # ---------------------------------------------------------------------------
+
+#: Geometric standard deviation of the log-normal size distribution of every
+#: aerosol table.  One value for all species; the per-species *DEFAULTS
+#: ``sigma`` field never reached the tables and was removed (developer,
+#: 2026-12-13).
+AERO_SIZE_SPREAD: float = 1.5
 
 AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "H2SO4_aq": {
         "conc":     1.0e-3,
         "size":     1.0,
-        "sigma":    1.5,
         "min_size": 0.1,
         # 2.0, not the LUT's 10.0: sulphate droplets in a volcanic plume are
         # sub-micron to ~1 um, and above ~3 um the TIR extinction goes grey and
@@ -128,7 +133,6 @@ AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "ASH": {
         "conc":     1.0e-3,
         "size":     1.0,
-        "sigma":    1.5,
         "min_size": 0.1,
         "max_size": 10.0,
         "comp":     0.60,   # SiO2 mass fraction (andesitic proxy)
@@ -136,7 +140,6 @@ AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "WATER": {
         "conc":     1.0e-3,
         "size":     1.0,
-        "sigma":    1.5,
         "min_size": 0.1,
         "max_size": 10.0,
         "comp":     None,
@@ -144,7 +147,6 @@ AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "ICE": {
         "conc":     1.0e-3,
         "size":     2.0,
-        "sigma":    1.5,
         "min_size": 1.0,
         "max_size": 20.0,
         "comp":     None,
@@ -152,7 +154,6 @@ AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "SOOT": {
         "conc":     1.0e-3,
         "size":     1.0,
-        "sigma":    1.5,
         "min_size": 0.01,
         "max_size": 10.0,
         "comp":     None,
@@ -160,7 +161,6 @@ AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "DUST": {
         "conc":     1.0e-3,
         "size":     1.0,
-        "sigma":    1.5,
         "min_size": 0.1,
         "max_size": 10.0,
         "comp":     0.60,   # SiO2 mass fraction
@@ -168,7 +168,6 @@ AERO_DEFAULTS: Mapping[str, Mapping[str, object]] = freeze({
     "OC": {
         "conc":     1.0e-3,
         "size":     1.0,
-        "sigma":    1.5,
         "min_size": 0.01,
         "max_size": 10.0,
         "comp":     None,

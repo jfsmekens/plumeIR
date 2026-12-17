@@ -40,7 +40,9 @@ import numpy as np
 
 from plumeIR.exceptions import FitError
 from plumeIR.forward.factory import build_forward_model
-from plumeIR.config.objects import EmissionGeometry, FitWindowConfig, SolarGeometry
+from plumeIR.config.objects import (
+    EmissionGeometry, FitWindowConfig, LayerGeometry, SolarGeometry,
+)
 from plumeIR.parameters.parameter import ParameterKind, ParameterSet
 from plumeIR.retrieval.nlls import NonLinearLeastSquares
 from plumeIR.retrieval.oe import OptimalEstimation
@@ -165,6 +167,7 @@ def fit_windows(spectrum, *, references, params, windows, geometry,
             warm = {n: seeds[label][n] for n in base.varied_names()
                     if n in seeds[label]}
             base = base.seeded(warm)
+        base = _logged_observer(base, spectrum, geometry, sid)
         base = _staged_temps(base, window, done, sid)
         base = _staged_shift(base, window, done, sid)
         base = _measured_dt_prox(base, spectrum, geometry, references[label], sid)
@@ -248,6 +251,64 @@ def _staged_temps(base: ParameterSet, window: FitWindowConfig,
         lo, hi = base[name].bounds
         staged[name] = min(max(float(source.values[name]), lo), hi)
     return base.seeded(staged) if staged else base
+
+
+def _logged_observer(base: ParameterSet, spectrum, geometry, sid: str) -> ParameterSet:
+    """
+    Seed parameters from this spectrum's logged observer readings (``obs_log``).
+
+    The series is built from the log's median; per spectrum, the reading at
+    its time (:class:`plumeIR.atmosphere.observer.ObserverReading`, logged
+    quantities only):
+
+    - layer: ``atm_temp`` at the logged temperature, held or as the start
+      as its ``vary`` says (``atm_temp_from`` still wins, applied after);
+    - emission: ``dt_prox`` the logged temperature minus the median (an
+      analytic offset of the proximal layer), held or as the start, and the
+      ``H2O_sc`` start scaled by the logged H2O over the median's
+      (:func:`~plumeIR.atmosphere.observer.vmr_ratio`).
+
+    Each value is clipped to the parameter's bounds, with a warning.  Solar
+    uses the logged pressure after the fits (the Xgas dry-air column).
+
+    Parameters
+    ----------
+    base : ParameterSet
+        The window's parameters.
+    spectrum : Spectrum
+        With ``observer`` (None, or nothing logged: ``base`` returned).
+    geometry
+        The series' geometry (the medians).
+    sid : str
+        Spectrum identifier, for messages.
+
+    Returns
+    -------
+    ParameterSet
+    """
+    reading = getattr(spectrum, "observer", None)
+    if reading is None or not reading.logged:
+        return base
+    names = base.names()
+    seeds: dict[str, float] = {}
+    if isinstance(geometry, LayerGeometry) and "temp" in reading.logged \
+            and "atm_temp" in names:
+        seeds["atm_temp"] = reading.temp
+    elif isinstance(geometry, EmissionGeometry):
+        from plumeIR.atmosphere.observer import built_values, vmr_ratio
+        if "temp" in reading.logged and "dt_prox" in names and geometry.obs_temp is not None:
+            seeds["dt_prox"] = reading.temp - geometry.obs_temp
+        ratio = vmr_ratio(reading, built_values(geometry))
+        if ratio is not None and "H2O_sc" in names:
+            seeds["H2O_sc"] = base["H2O_sc"].value * ratio
+    clipped = {}
+    for name, value in seeds.items():
+        lo, hi = base[name].bounds
+        if not lo <= value <= hi:
+            logger.warning("%s: %s %.4g from obs_log clipped to [%g, %g]",
+                           sid, name, value, lo, hi)
+        clipped[name] = min(max(float(value), lo), hi)
+    return base.seeded(clipped) if clipped else base
 
 
 def _measured_dt_prox(base: ParameterSet, spectrum, geometry, reference,
@@ -515,6 +576,11 @@ def iter_retrieval(
             "OE without a measurement noise: every point is given sigma = 1.0 "
             "in the spectrum's units, so the posterior errors are not "
             "calibrated. Pass sigma to read them as uncertainties")
+    if getattr(geometry, "obs_log", None) is not None:
+        logger.info("Observer log %s: %s per spectrum from the logged readings",
+                    Path(geometry.obs_log).name,
+                    {LayerGeometry: "atm_temp", EmissionGeometry: "dt_prox and the H2O_sc start",
+                     SolarGeometry: "the Xgas dry-air column"}.get(type(geometry), "nothing"))
     if isinstance(geometry, EmissionGeometry) and geometry.dt_prox_from is not None:
         t_obs = sorted({round(float(r.T_surface), 2) for r in references.values()
                         if getattr(r, "T_surface", None) is not None})

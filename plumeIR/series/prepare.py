@@ -35,11 +35,12 @@ from pathlib import Path
 
 from plumeIR.atmosphere import ProfileRecord, prepare_profile
 from plumeIR.atmosphere.column import DryAirColumn, dry_air_column
+from plumeIR.atmosphere.observer import observe
 from plumeIR.preprocess.products import PreprocessReport, preprocess_products
 from plumeIR.config.builder import build_from_config, build_from_raw, resolve_plume_temp
 from plumeIR.config.parser import read_config
 from plumeIR.config.paths import resolve_config_paths
-from plumeIR.config.objects import PlotConfig, PreprocessConfig, SolarGeometry
+from plumeIR.config.objects import LayerGeometry, PlotConfig, PreprocessConfig, SolarGeometry
 from plumeIR.preprocess.sun import observe_sun
 from plumeIR.preprocess.sun_fraction import SunFractions, measure_sun_fraction
 from plumeIR.ephemeris import visible_range
@@ -155,9 +156,9 @@ class RunSetup:
         What the whole-spectrum preprocessing measured (and applied), per spectrum
         and for the run; ``None`` when the setup was built without it.
     profile : ProfileRecord or None
-        How the profile was adjusted to the day (``*GEOMETRY sounding``);
-        ``geometry.atm_path`` is then the profile built.  ``None``: the
-        configured ``atm_path`` as it is.
+        How the profile was adjusted to the day (``*GEOMETRY sounding`` and
+        the observer measurements); ``geometry.atm_path`` is then the
+        profile built.  ``None``: the configured ``atm_path`` as it is.
     dry_air : DryAirColumn or None
         The air above the observer, for Xgas (solar); None in other geometries.
     """
@@ -189,8 +190,11 @@ def warn_experimental(geometry, retrieval, windows=()) -> None:
 
     Supported: layer and emission geometries, and solar occultation for plume
     columns and ratios in mid-infrared windows with manual tracking, all with
-    NLLS.  Solar in the near infrared or with an active tracker, and optimal
-    estimation, run but are not validated on real data.
+    NLLS.  Solar in the near infrared or with an active tracker, optimal
+    estimation, and in the layer geometry HF and aerosols (developer,
+    2026-12-13: no v3 validation; a comparison with v2 could not validate
+    them, v2's line shape being the documented cause of its HCl factor) run
+    but are not validated on real data.
 
     Parameters
     ----------
@@ -215,6 +219,20 @@ def warn_experimental(geometry, retrieval, windows=()) -> None:
             "Optimal estimation is experimental: it has not been validated on "
             "real data, and prior widths default to a quarter of each "
             "parameter's bounds unless sigma_prior is set (P11-7)")
+    if isinstance(geometry, LayerGeometry):
+        hf = [w.label for w in windows if "HF" in w.plume_gases]
+        if hf:
+            logger.warning(
+                "HF in the layer geometry (%s) is experimental: no v3 validation; "
+                "on the one dataset compared it reads 2.9x v2, plausibly v2's line "
+                "shape as for HCl, unconfirmed", ", ".join(hf))
+        aero = [f"{w.label} {list(w.plume_aero)}" for w in windows if w.plume_aero]
+        if aero:
+            logger.warning(
+                "Aerosols in the layer geometry (%s) are experimental: aerosol "
+                "retrieval is validated in the emission geometry only; on the one "
+                "layer dataset tested a fitted WATER size sat on its lower bound "
+                "in most spectra", "; ".join(aero))
     for window in windows:
         if not window.dual_gases:
             continue
@@ -345,8 +363,12 @@ def prepare_run(
             {spectrum_id(s) for s in spectra})
         kept = {s.filename for s in spectra}
         raw = [r for r in raw if r.filename in kept]
-    # The profile adjusted to the day (*GEOMETRY sounding), before anything
-    # reads atm_path; emission's plume temperature then comes from it.
+    # The air at the observer per spectrum (*GEOMETRY obs_*, obs_log): from
+    # the log at each spectrum's time, else the single values.
+    spectra = observe(spectra, geometry)
+    # The profile adjusted to the day (*GEOMETRY sounding, then the observer
+    # measurements), before anything reads atm_path; emission's plume
+    # temperature then comes from it.
     geometry, profile = prepare_profile(
         geometry, spectra, _resolve_cache_dir(cache_dir, model))
     if profile is not None:
@@ -366,6 +388,10 @@ def prepare_run(
         else:
             dry_air = dry_air_column(geometry.atm_path, geometry.obs_height,
                                      geometry.lat, geometry.obs_pres)
+            logged = {spectrum_id(s): s.observer.pres for s in spectra
+                      if s.observer is not None and "pres" in s.observer.logged}
+            if logged:
+                dry_air = dry_air.with_pressures(logged)
 
     references: dict = {}
     params:     dict = {}

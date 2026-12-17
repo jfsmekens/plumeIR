@@ -245,33 +245,78 @@ class TestMergeSounding:
             P.merge_sounding(c, s, 45.0)
 
 
-class TestAdjustToSurface:
+class TestAdjustToObserver:
 
     def test_observations_reproduced_at_the_observer(self):
         c = _clim()
-        atm, info = P.adjust_to_surface(c, 0.3, 45.0, temp=295.0, rh=40.0, pres=990.0)
-        i = int(np.flatnonzero(np.isclose(atm["HGT"], 0.3))[0])
-        assert atm["TEM"][i] == pytest.approx(295.0)
-        assert atm["PRE"][i] == pytest.approx(990.0)
-        e = atm["H2O"][i] * 1e-6 * atm["PRE"][i]
-        assert 100 * e / saturation_vapour_pressure(atm["TEM"][i] - 273.15) == pytest.approx(40.0)
-        P.check_profile(atm)
+        for taper in P.TEMP_TAPERS:
+            atm, info = P.adjust_to_observer(c, 0.3, 45.0, temp=295.0, rh=40.0,
+                                             pres=990.0, temp_taper=taper)
+            i = int(np.flatnonzero(np.isclose(atm["HGT"], 0.3))[0])
+            assert atm["TEM"][i] == pytest.approx(295.0)
+            assert atm["PRE"][i] == pytest.approx(990.0)
+            e = atm["H2O"][i] * 1e-6 * atm["PRE"][i]
+            assert 100 * e / saturation_vapour_pressure(atm["TEM"][i] - 273.15) \
+                == pytest.approx(40.0)
+            assert info["p_profile"] != pytest.approx(990.0)   # the offset is real
+            P.check_profile(atm)
 
-    def test_offsets_vanish_above_tropopause_and_boundary_layer(self):
+    def test_pressure_scales_the_whole_column(self):
         c = _clim()
-        atm, info = P.adjust_to_surface(c, 0.0, 45.0, temp=298.0, rh=90.0)
-        assert info["z_tropopause"] == pytest.approx(11.0, abs=0.1)
+        atm, info = P.adjust_to_observer(c, 0.0, 45.0, pres=1.01 * c["PRE"][0])
+        np.testing.assert_allclose(atm["PRE"], 1.01 * c["PRE"], rtol=1e-12)
+        assert info["pres_factor"] == pytest.approx(1.01)
+        np.testing.assert_allclose(atm["TEM"], c["TEM"])
+        assert atm["HGT"][0] == pytest.approx(0.0)
+        assert atm["HGT"][-1] > c["HGT"][-1]        # more air above: rebuilt heights rise
+
+    def test_climatology_tapers_temperature_at_the_tropopause(self):
+        c = _clim()
+        atm, info = P.adjust_to_observer(c, 0.0, 45.0, temp=298.0, rh=90.0)
+        assert info["z_taper_T"] == pytest.approx(11.0, abs=0.1)
         assert atm["PRE"].size == c["PRE"].size          # observer on a level
         np.testing.assert_allclose(atm["TEM"][c["HGT"] >= 11.0], c["TEM"][c["HGT"] >= 11.0])
         np.testing.assert_allclose(atm["H2O"][c["HGT"] >= 2.0], c["H2O"][c["HGT"] >= 2.0])
         assert atm["TEM"][0] == pytest.approx(298.0)
+        mid = (c["HGT"] > 2.5) & (c["HGT"] < 10.0)
+        assert np.all(atm["TEM"][mid] > c["TEM"][mid])   # still offset above 2 km
+
+    def test_sounding_tapers_temperature_over_the_boundary_layer(self):
+        c = _clim()
+        z = c["HGT"]
+        z_obs = float(z[1])                                  # ~1 km, on a level
+        atm, info = P.adjust_to_observer(c, z_obs, 45.0, temp=c["TEM"][1] + 3.0,
+                                         temp_taper="boundary")
+        assert info["z_taper_T"] == pytest.approx(z_obs + P.BOUNDARY_KM)
+        assert atm["TEM"].size == c["TEM"].size
+        # level by level (the rebuilt heights move): no offset from 2 km above
+        # the observer, not the ground, and an offset below that
+        top = z >= z_obs + P.BOUNDARY_KM - 1e-9
+        np.testing.assert_allclose(atm["TEM"][top], c["TEM"][top])
+        below = (z > z_obs) & ~top
+        assert below.any() and np.all(atm["TEM"][below] > c["TEM"][below])
+        assert atm["TEM"][1] == pytest.approx(c["TEM"][1] + 3.0)
+
+    def test_divergence_warns_and_applies(self, caplog):
+        c = _clim()
+        with caplog.at_level(logging.WARNING, logger="plumeIR.atmosphere.profile"):
+            P.adjust_to_observer(c, 0.0, 45.0, temp=c["TEM"][0] + 4.9,
+                                 pres=c["PRE"][0] - 4.9)
+        assert caplog.text == ""
+        with caplog.at_level(logging.WARNING, logger="plumeIR.atmosphere.profile"):
+            atm, _ = P.adjust_to_observer(c, 0.0, 45.0, temp=c["TEM"][0] + 6.0,
+                                          pres=c["PRE"][0] - 6.0)
+        assert "obs_temp" in caplog.text and "obs_pres" in caplog.text
+        assert atm["TEM"][0] == pytest.approx(c["TEM"][0] + 6.0)
 
     def test_nothing_given_changes_nothing(self):
         c = _clim()
-        atm, info = P.adjust_to_surface(c, 0.0, 45.0)
-        for k in ("PRE", "TEM", "H2O"):
-            np.testing.assert_allclose(atm[k], c[k], rtol=1e-12)
-        np.testing.assert_allclose(atm["HGT"], c["HGT"], atol=1e-9)
+        atm, info = P.adjust_to_observer(c, 0.0, 45.0)
+        assert atm is c and info == {}
+
+    def test_unknown_taper(self):
+        with pytest.raises(ValueError, match="temp_taper"):
+            P.adjust_to_observer(_clim(), 0.0, 45.0, temp=290.0, temp_taper="surface")
 
 
 class TestWriting:
@@ -381,10 +426,14 @@ class TestPrepareProfile:
         assert any("sounding file" in ln for ln in rec.summary_lines())
         assert g2.sounding == str(s)
 
-    def test_surface(self, clim_file, tmp_path):
-        g = _solar_geometry(clim_file, sounding="surface", obs_temp=290.0)
+    def test_measurements_alone_move_the_climatology(self, clim_file, tmp_path):
+        g = _solar_geometry(clim_file, obs_temp=290.0, obs_pres=1000.0)
         g2, rec = prepare_profile(g, [], tmp_path)
-        assert rec.mode == "surface" and rec.info["dT"] != 0
+        assert rec.mode == "climatology" and rec.info["dT"] != 0
+        assert rec.info["z_taper_T"] > 5.0                 # the tropopause
+        assert rec.observer == {"obs_temp": 290.0, "obs_pres": 1000.0}
+        assert any("moved to" in ln for ln in rec.summary_lines())
+        assert g2.atm_path == rec.path
 
     def test_auto_needs_utc_times(self):
         class S:
@@ -413,31 +462,32 @@ class TestConfig:
         _check_sounding(errors, geom)
         return errors
 
-    def test_rules(self, caplog):
+    def test_rules(self):
         assert self._check() == []
         assert any("lat" in e for e in self._check(sounding="x.csv"))
         assert any("lon" in e for e in self._check(sounding="auto", lat=60.0))
         assert self._check(sounding="auto", lat=60.0, lon=-20.0) == []
-        assert any("at least one" in e for e in self._check(sounding="surface", lat=60.0))
-        assert self._check(sounding="Surface", lat=60.0, obs_rh=50.0) == []
-        with caplog.at_level(logging.WARNING, logger="plumeIR.config.validator"):
-            assert self._check(obs_temp=290.0) == []
-        assert "only with sounding : surface" in caplog.text
+        # a measurement moves the profile: the hydrostatic heights need lat
+        for key in ("obs_temp", "obs_pres", "obs_rh", "obs_log"):
+            assert any("GEOMETRY.lat" in e for e in self._check(**{key: 1.0}))
+        assert self._check(obs_temp=290.0, lat=60.0) == []
 
-    def test_solar_obs_pres_is_used_for_xgas(self, caplog):
-        # In solar, obs_pres sets the dry-air column:
-        # no "ignored" warning for it, still one for the others.
-        from plumeIR.config.validator import _check_sounding
-        with caplog.at_level(logging.WARNING, logger="plumeIR.config.validator"):
-            _check_sounding([], {"obs_pres": 1003.0}, "solar")
-            _check_sounding([], {"sounding": "auto", "lat": 60.0, "lon": -20.0,
-                                 "obs_pres": 1003.0}, "solar")
-        assert "ignored" not in caplog.text
-        with caplog.at_level(logging.WARNING, logger="plumeIR.config.validator"):
-            _check_sounding([], {"obs_pres": 1003.0, "obs_temp": 290.0}, "solar")
-            _check_sounding([], {"obs_pres": 1003.0}, "emission")
-        assert "GEOMETRY.obs_temp: used only" in caplog.text
-        assert "GEOMETRY.obs_pres: used only" in caplog.text
+    def _observer(self, gtype, **geom):
+        from plumeIR.config.validator import _check_observer
+        errors: list[str] = []
+        _check_observer(errors, geom, gtype)
+        return errors
+
+    def test_observer_rules(self):
+        errs = self._observer("layer")
+        assert any("GEOMETRY.obs_temp: required" in e for e in errs)
+        assert any("GEOMETRY.obs_pres: required" in e for e in errs)
+        assert self._observer("layer", obs_temp=284.0, obs_pres=973.0) == []
+        assert self._observer("layer", obs_log="log.csv") == []      # columns: builder
+        assert self._observer("emission") == [] and self._observer("solar") == []
+        assert any("dt_prox_from" in e for e in
+                   self._observer("emission", obs_log="log.csv", dt_prox_from="opaque_bt"))
+        assert self._observer("emission", obs_temp=290.0, dt_prox_from="opaque_bt") == []
 
     def test_keywords_are_not_paths(self, tmp_path):
         from plumeIR.config.paths import resolve_config_paths

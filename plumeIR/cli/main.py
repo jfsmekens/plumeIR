@@ -11,6 +11,7 @@ The plumeIR command line: ``python -m plumeIR CONFIG`` or ``plumeIR CONFIG``.
     plumeIR plot RESULTS_FOLDER {list,ratio,series,canvas} [...] (plumeIR.cli.plot)
     plumeIR sun CONFIG [--csv FILE]                            (plumeIR.cli.sun)
     plumeIR sounding --lat LAT --lon LON --time TIME [options] (plumeIR.cli.sounding)
+    plumeIR example-data [NAME ...] [--to DIR]                (plumeIR.cli.example_data)
 
 Runs the whole retrieval for one config and writes one folder per run
 (``plumeIR.series.folder``): the config as run, the long and wide results tables,
@@ -99,7 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "spectra, as set out in a plumeIR config file.",
         epilog="Other commands (each with --help): 'plumeIR plot' plots and 'plumeIR analyse' "
                "analyses results folders, 'plumeIR sun' checks a solar config before fitting, "
-               "'plumeIR sounding' downloads a radiosonde profile.",
+               "'plumeIR sounding' downloads a radiosonde profile, 'plumeIR example-data' "
+               "the example spectra.",
     )
     p.add_argument("config", type=Path, metavar="CONFIG",
                    help="the .ini config file to run, or with --inspect or "
@@ -483,6 +485,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "sounding" and not Path(argv[0]).exists():
         from plumeIR.cli.sounding import main as sounding_main
         return sounding_main(argv[1:])
+    # ``plumeIR example-data NAME``: download an example dataset.
+    if argv and argv[0] == "example-data" and not Path(argv[0]).exists():
+        from plumeIR.cli.example_data import main as example_data_main
+        return example_data_main(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.workers is not None and not args.parallel:

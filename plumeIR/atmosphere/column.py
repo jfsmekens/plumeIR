@@ -9,7 +9,10 @@ form without O2):
 
 ``P_obs`` is ``*GEOMETRY obs_pres`` when given, else the profile's pressure
 at ``obs_height`` (decided 2026-12-02, developer: no separate surface
-pressure key).  ``ḡ`` is the gravity weighted by the mass of the column
+pressure key).  With a pressure column in ``*GEOMETRY obs_log`` it is the
+logged pressure at each spectrum's time (:meth:`DryAirColumn.for_spectrum`;
+DEFER-31, 2026-12-16): ``ḡ`` and the profile are those of the log's median,
+and the air column scales with the pressure.  ``ḡ`` is the gravity weighted by the mass of the column
 above the observer, from the profile and normal gravity at the site
 latitude.  ``C_H2O`` is the H2O vertical column fitted in the same window
 where H2O is fitted there, else the profile's own.
@@ -25,7 +28,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +69,9 @@ class DryAirColumn:
         The profile's dry-air column by density integration [molec cm⁻²],
         for the record: equals ``air_column − h2o_prior·m_H2O/m_dry`` when
         ``P_obs`` is the profile's own pressure.
+    pressures : dict
+        Spectrum id → the pressure at the observer then [hPa], from
+        ``obs_log``; empty when the pressure is one value for the run.
     """
     p_obs:       float
     p_source:    str
@@ -73,6 +79,25 @@ class DryAirColumn:
     air_column:  float
     h2o_prior:   float
     profile_dry: float
+    pressures:   dict = field(default_factory=dict, repr=False, compare=False)
+
+    def for_spectrum(self, spectrum_id: str) -> "DryAirColumn":
+        """
+        The column for one spectrum: at its logged pressure, where the run
+        has ``pressures``; else this column.
+
+        The air column scales with the pressure (``P/(ḡ·m_dry)``, ``ḡ`` the
+        median profile's); the a priori H2O column is the profile's.
+        """
+        p = self.pressures.get(spectrum_id)
+        if p is None:
+            return self
+        return replace(self, p_obs=float(p), p_source="obs_log",
+                       air_column=self.air_column * float(p) / self.p_obs, pressures={})
+
+    def with_pressures(self, pressures: dict) -> "DryAirColumn":
+        """This column with per-spectrum pressures (spectrum id → [hPa])."""
+        return replace(self, pressures=dict(pressures))
 
     def dry(self, h2o_column: float | np.ndarray) -> float | np.ndarray:
         """
@@ -94,6 +119,10 @@ class DryAirColumn:
         """Lines for ``summary.txt``."""
         src = ("obs_pres" if self.p_source == "obs_pres"
                else "the profile at obs_height")
+        if self.pressures:
+            p = np.array(list(self.pressures.values()), float)
+            src = (f"the obs_log median; per spectrum the logged pressure, "
+                   f"{p.min():.2f}-{p.max():.2f} hPa")
         return [
             f"dry air         P_obs {self.p_obs:.2f} hPa ({src}), "
             f"mean gravity {self.g_mean:.4f} m/s2",

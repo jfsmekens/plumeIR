@@ -91,8 +91,8 @@ data_dir : /tmp
 *GEOMETRY
 type        : layer
 pathlength  : 1.0
-atm_temp    : 280
-atm_pres    : 1000
+obs_temp    : 280
+obs_pres    : 1000
 plume_temp  : 400
 plume_pres  : 1000
 {extra_geom}
@@ -853,7 +853,7 @@ class TestConfigAsData:
             "DATA": {"data_dir": "/data/#2024/run 1/", "filter_files": True,
                      "filter_string": None, "max_spec": 5},
             "MODEL": {"nperwn": 25, "model_padding": 50.5},
-            "GEOMETRY": {"type": "layer", "pathlength": 1e-3, "atm_temp": 280.25,
+            "GEOMETRY": {"type": "layer", "pathlength": 1e-3, "obs_temp": 280.25,
                          "fit_plume_temp": False},
             "RETRIEVAL": {"apod_type": "NB medium", "fov": 0.0213},
             "DEFAULTS": {"so2_conc": 5.0, "h2so4_aq_size": 0.7},

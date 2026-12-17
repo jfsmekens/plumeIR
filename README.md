@@ -1,6 +1,6 @@
 # plumeIR
 
-> **Pre-release (3.0.0rc8).** This is a preview of plumeIR v3 on the
+> **Pre-release (3.0.0rc9).** This is a preview of plumeIR v3 on the
 > `v3-preview` branch, published so it can be tried before release. Results
 > and config keys may still change. The stable version is v2.0, on `main`
 > and at tag `v2.0`.
@@ -43,13 +43,14 @@ changed retrieved columns ([CHANGELOG.md](CHANGELOG.md)).
 - NLLS retrieval (`scipy.optimize`), fitting spectra one after another or in parallel.
 - MIDAC (`.spc`) and Bruker OPUS instruments. ILS settings (maximum OPD, apodisation) are read from the files.
 - Solar occultation: plume gas columns and ratios in mid-infrared windows. Checked on one day, one eruption and one hand-tracked MIDAC. Columns read low when part of the sun is out of view, for a reason not yet known, so those spectra are marked and each ratio is also given from full-sun spectra alone; very thin plumes have an error floor ([config guide](docs/CONFIG_GUIDE.md), section 3.3). Needs the ACE-FTS solar atlas, which you download yourself (see [The solar line spectrum](#the-solar-line-spectrum)).
-- Plume aerosols with Mie optical properties: sulphuric acid, volcanic ash and the other entries of mieEODG's refractive-index database.
+- Plume aerosols with Mie optical properties in the emission geometry: sulphuric acid, volcanic ash and the other entries of mieEODG's refractive-index database.
 - A command-line program with a live display of the fits, the column time series and the gas-ratio regressions. A finished series can be reopened in an inspector.
 - A composition analysis of finished series: gas ratios, molar and mass fractions, and how they change through the series.
 
-**Shipped but experimental** (near-infrared or tracker-fed solar, optimal estimation and dual gases log a warning at run time)
+**Shipped but experimental** (each logs a warning at run time)
 - Solar occultation beyond plume columns and ratios: Xgas and its excess over a background (ΔX), untested on spectra outside a plume and with XN2O differing by 15% between windows; near-infrared windows; active sun trackers; Bruker spectra.
 - Optimal estimation (`retrieval_method : oe`): works, but how to specify priors is still open.
+- In the layer geometry, HF and plume aerosols (the example's 4020-4060 and 750-1250 cm⁻¹ windows): no v3 validation. HF reads 2.9 times v2's on the one dataset compared, plausibly for the line-shape reason that HCl does, which a comparison with v2 cannot confirm; a fitted WATER radius sits on its lower bound in most spectra.
 - A gas fitted in both the ambient air and the plume (`{GAS}_atm` + `{GAS}`; layer and solar), and a plume temperature passed from one fit window to the next (`plume_temp_from`; layer).
 
 **Not in v3.0**
@@ -177,9 +178,20 @@ The `examples/` folder holds one config per geometry:
 | `emission.ini` | Bruker, a plume against the sky | SO2, sulphate and ash |
 | `solar.ini` | MIDAC, the sun through a plume | SO2 and HCl, and ambient N2O as a check |
 
-The spectra they were validated on are not in this repository; they will be
-archived on Zenodo with the v3.0 release.
-<!-- Developer: add the example-data record's DOI here at publication. -->
+The spectra are not in this repository. From its root,
+
+```bash
+plumeIR example-data layer        # or emission, solar, all
+```
+
+downloads an example's spectra, checks them and unpacks them into `data/`,
+where the configs look for them. They are licensed CC BY 4.0
+([jfsmekens/plumeIR-example-data](https://github.com/jfsmekens/plumeIR-example-data)).
+The notebooks in [examples/notebooks/](examples/notebooks/) walk through each
+example: the command line, the same run from Python, the composition
+analysis, the emission and the solar geometry.
+<!-- Developer: add the example data's DOI here once Zenodo archives the data repository. -->
+
 Copy the config closest to your measurement, set `data_dir` to the folder
 holding your spectra and the `*GEOMETRY` values to your setup ([config
 guide](docs/CONFIG_GUIDE.md)), then:
@@ -220,6 +232,7 @@ script or a notebook: [From Python](docs/USAGE.md#from-python).
 | Document | For |
 |---|---|
 | [docs/USAGE.md](docs/USAGE.md) | the command line, the output files, the composition analysis, Python, a solar walkthrough |
+| [examples/notebooks/](examples/notebooks/) | five notebooks, run with their outputs: a run from the command line and from Python, the composition analysis, emission, solar |
 | [docs/CONFIG_GUIDE.md](docs/CONFIG_GUIDE.md) | how to write a config: what to measure, how to choose windows, worked examples, common mistakes |
 | [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) | every config key |
 | [CHANGELOG.md](CHANGELOG.md) | moving from v2, and what changed in each preview |
@@ -235,7 +248,7 @@ Two things to know before reading results:
 
 ## Validation
 
-v3.0 has been checked on real datasets against independent results.
+v3.0 has been checked on real datasets against earlier codes' fits of the same spectra.
 
 | Geometry | Data | Reference | Result |
 |---|---|---|---|
@@ -247,6 +260,18 @@ All spectra converge in the layer and emission datasets; in the solar one,
 the 37 spectra with less than a fifth of the sun in view are skipped and
 every other converges. The reasons for each difference from
 v2 are given in the [CHANGELOG](CHANGELOG.md).
+
+**What this shows, and what it does not.** The earlier codes are references,
+not truth: agreement in time (r 0.97-0.99) shows v3 follows the same plume,
+and each difference in level comes from a change in the model, not from a
+measurement of the true column. The absolute columns rest on the forward
+model itself, whose parts are each checked against direct RFM runs (the gas
+tables, the H2O continuum, the emission layering) and which recovers known
+columns from synthetic spectra (the test suite). Against v2, the HCl, CO and
+CO2 factors are larger than v2's known line-shape faults explain on their
+own; v3's line shape is the better-founded of the two, but the remainder is
+not explained. HF and aerosols in the layer geometry have no v3 validation
+and are experimental ([What v3.0 supports](#what-v30-supports)).
 
 ## Citing
 
@@ -275,6 +300,7 @@ If you use plumeIR in published work, please cite:
 - RFM: Dudhia, A. (2017), *J. Quant. Spectrosc. Radiat. Transfer* **186**, 243-253.
 - HITRAN, in the edition your line list comes from (see [hitran.org](https://hitran.org)).
 - The refractive-index sources of the aerosols you fit, as listed by mieEODG.
+- The example spectra, if you use them: the paper named in each dataset's `README.txt`.
 
 ## Licence
 
